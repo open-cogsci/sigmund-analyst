@@ -31,10 +31,10 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
-
 import httpx
 import mcp_types as types
 from mcp.server.lowlevel import NotificationOptions, Server
+from .... import settings
 
 logger = logging.getLogger(__name__)
 
@@ -102,8 +102,8 @@ class JASPClientError(Exception):
 class JASPClient:
     """Minimal async JSON-RPC v2 client for JASP's HTTP endpoint."""
 
-    def __init__(self, url: str, http: httpx.AsyncClient):
-        self.url = url.rstrip('/')
+    def __init__(self, http: httpx.AsyncClient):        
+        self.url = settings.sigmund_mcp_jasp_rpc_url
         self._http = http
         self._id = 0
 
@@ -186,7 +186,6 @@ class _JASPServer(Server):
         self._tools: list[types.Tool] = [_ping_tool()]
         self._discovered = False
         self._session = None  # captured from the first request's ctx
-        self._status = f'Connecting to JASP at {url} ...'
         super().__init__(
             'jasp',
             instructions=SERVER_INSTRUCTIONS,
@@ -198,15 +197,6 @@ class _JASPServer(Server):
     # ------------------------------------------------------------------
     # Relay/GUI integration
     # ------------------------------------------------------------------
-    @property
-    def status_message(self) -> str:
-        """Shown in small print on the relay GUI toggle button.
-
-        Only reads a plain str attribute (atomic in CPython), so it is safe
-        to poll from the GUI thread while the agent thread updates it.
-        """
-        return self._status
-
     def create_initialization_options(
         self,
         notification_options: NotificationOptions | None = None,

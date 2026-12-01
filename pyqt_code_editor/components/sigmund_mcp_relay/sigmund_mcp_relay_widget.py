@@ -1,12 +1,17 @@
 import os
+from pathlib import Path
 from qtpy.QtWidgets import QFileDialog, QMessageBox
-from mcp_relay.agent import InProcessServerProvider, RelayWidget
+from mcp_relay.agent import InProcessServerProvider, RelayWidget, call_on_gui_thread
 import logging
 from .servers.mcp_sigmund_analyst import make_mcp as make_mcp_sigmund_analyst
 from .servers.mcp_filesystem import make_mcp as make_mcp_filesystem
 from .servers.mcp_jasp import make_mcp as make_mcp_jasp
 from ... import settings
 logger = logging.getLogger(__name__)
+
+# Chromium locks the browser profile while the application runs, so every
+# embedding application gets its own profile directory.
+BROWSER_PROFILE_DIR = Path.home() / ".config" / "sigmund-analyst" / "browser-profile"
 
 
 def pick_fs_root() -> str:
@@ -31,7 +36,8 @@ class SigmundMCPRelayWidget(RelayWidget):
         self._editor_panel = editor_panel        
         super().__init__(parent,
               relay_url=settings.sigmund_mcp_relay_url,
-              providers=self.providers())
+              providers=self.providers(),
+              browser_profile_dir=BROWSER_PROFILE_DIR)
         self.switch_to_sigmund_2.connect(self._switch_to_sigmund_2)
         
     def _switch_to_sigmund_2(self):
@@ -48,21 +54,18 @@ class SigmundMCPRelayWidget(RelayWidget):
                 "sigmund-analyst",
                 make_mcp_sigmund_analyst(self._editor_panel),
                 display_name="Execute code",
-                enabled=False
             ),
             "files": InProcessServerProvider(
                 "files",
                 make_mcp_filesystem,
-                args_provider=pick_fs_root,
+                args_provider=lambda: call_on_gui_thread(pick_fs_root),
+                args_description=lambda root: f"Access to {root}",
                 display_name="Access files and folders",
-                enabled=False
             ),
             "jasp": InProcessServerProvider(
                 "jasp",
                 make_mcp_jasp,
-                args_provider=lambda: settings.sigmund_mcp_jasp_rpc_url,
                 display_name="Perform statistics with JASP",
-                enabled=False
             )
         }
         return providers
