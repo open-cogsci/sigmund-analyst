@@ -102,8 +102,8 @@ class JASPClientError(Exception):
 class JASPClient:
     """Minimal async JSON-RPC v2 client for JASP's HTTP endpoint."""
 
-    def __init__(self, http: httpx.AsyncClient):        
-        self.url = settings.sigmund_mcp_jasp_rpc_url
+    def __init__(self, url, http: httpx.AsyncClient):        
+        self.url = url
         self._http = http
         self._id = 0
 
@@ -334,17 +334,14 @@ def _error_result(text: str) -> types.CallToolResult:
         content=[types.TextContent(type='text', text=text)], is_error=True)
 
 
-def make_mcp(url) -> _JASPServer:
+def make_mcp() -> _JASPServer:
     """Build a fresh JASP MCP server for one relay session.
 
     Used directly as the ``server_factory`` of an ``InProcessServerProvider``
-    (called once per session as ``make_mcp(*args)``), with ``url`` supplied
-    through the provider's ``args_provider`` -- e.g. from the
-    ``sigmund_mcp_jasp_rpc_url`` setting (default
-    ``http://127.0.0.1:48164/rpc``).
+    (called once per session as ``make_mcp(*args)``).
 
     Returns:
         A new ``_JASPServer`` with its own JASP connection, poller, and
         status message.
     """
-    return _JASPServer(url)
+    return _JASPServer(settings.sigmund_mcp_jasp_rpc_url)

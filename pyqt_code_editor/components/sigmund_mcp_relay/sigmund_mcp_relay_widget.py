@@ -53,19 +53,19 @@ class SigmundMCPRelayWidget(RelayWidget):
             "sigmund-analyst": InProcessServerProvider(
                 "sigmund-analyst",
                 make_mcp_sigmund_analyst(self._editor_panel),
-                display_name="Execute code",
+                display_name="Execute Code",
             ),
             "files": InProcessServerProvider(
                 "files",
                 make_mcp_filesystem,
                 args_provider=lambda: call_on_gui_thread(pick_fs_root),
                 args_description=lambda root: f"Access to {root}",
-                display_name="Access files and folders",
+                display_name="Access Files and Folders",
             ),
             "jasp": InProcessServerProvider(
                 "jasp",
                 make_mcp_jasp,
-                display_name="Perform statistics with JASP",
+                display_name="Perform Statistics with JASP",
             )
         }
         return providers
