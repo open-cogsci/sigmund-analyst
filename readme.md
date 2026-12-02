@@ -23,6 +23,7 @@ Features:
 - Workspace explorer
 - Editor panel with splittable tabs
 - Settings panel
+- Package updater
 
 ![](screenshot.png)
 
@@ -31,7 +32,7 @@ Features:
 
 ### SigmundAI for collaborative code editing
 
-You can code together with SigmundAI. This works similarly to (and is an alternative to) apps such as Claude Code, Codex, and Mistral Vibe. To activate SigmundAI integration, simply log into <https://sigmundai.eu> (subscription required). Sigmund Analyst will then automatically connect to SigmundAI when you enable the Sigmund panel in the toolbar.
+You can code together with SigmundAI. This works similarly to (and is an alternative to) apps such as VS Code, Claude Code, Codex, and Mistral Vibe. To activate SigmundAI integration, click on the brain icon in the toolbar and log in (subscription required).
 
 
 ### Mistral Codestral for as-you-type suggestions
@@ -56,7 +57,7 @@ The easiest way to install Sigmund Analyst on Linux is to download and run the i
 Currently, the Linux installer is tested on Ubuntu 26.04.
 
 ```
-bash <(curl -L https://github.com/open-cogsci/OpenSesame/raw/refs/heads/4.1/linux-installer.sh) --install
+bash <(curl -L https://github.com/open-cogsci/OpenSesame/raw/refs/heads/nightingale/linux-installer.sh) --install
 ```
 
 
