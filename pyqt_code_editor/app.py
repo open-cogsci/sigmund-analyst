@@ -3,7 +3,7 @@ import sys
 import logging
 from qtpy.QtWidgets import QMainWindow, QShortcut, QMessageBox, \
     QDockWidget, QToolBar, QAction, QApplication
-from qtpy.QtCore import Qt, QSize
+from qtpy.QtCore import Qt, QSize, QTimer
 from qtpy.QtGui import QKeySequence, QIcon
 import qtawesome as qta
 from .widgets import QuickOpenFileDialog
@@ -15,6 +15,7 @@ from .components.workspace_explorer import WorkspaceExplorer
 from .components.sigmund import Sigmund
 from .components.sigmund_mcp_relay import SigmundMCPRelay
 from .components.settings_panel import SettingsPanel
+from .components.updater import Updater
 from . import settings, watchdog, __version__
 from pyqt_code_editor.signal_router import signal_router
 if '--debug' in sys.argv:
@@ -75,6 +76,13 @@ class SigmundAnalyst(QMainWindow):
         self.addDockWidget(Qt.RightDockWidgetArea, self._settings_panel)
         self._setup_dock_widget(self._settings_panel, "Settings")
 
+        # Set up the updater, which checks whether packages can be updated
+        # through pip. The updater dock and its toolbar button stay hidden
+        # until updates have been found.
+        self._updater = Updater(parent=self)
+        self._updater.run_requested.connect(self._execute_update_script)
+        self.addDockWidget(Qt.BottomDockWidgetArea, self._updater)
+
         # Shortcuts
         self._quick_open_shortcut = QShortcut(
             QKeySequence(settings.shortcut_quick_open_file), self
@@ -127,6 +135,11 @@ class SigmundAnalyst(QMainWindow):
 
         self._setup_toolbar()
 
+        # The updater's toolbar button is hidden until updates have been found
+        self._updater.register_toolbar(self.toolbar)
+        QTimer.singleShot(
+            Updater.CHECK_DELAY, self._updater.check_for_updates)
+
         # Restoring the geometry often crashes with a segfault, so for now we 
         # just use this default
         # just use this default
@@ -134,6 +147,7 @@ class SigmundAnalyst(QMainWindow):
         self._jupyter_console.hide()
         self._sigmund.hide()
         self._settings_panel.hide()
+        self._updater.hide()
         # # If we have no saved geometry/state, hide the docks by default
         # if not settings.window_geometry or not settings.window_state:
             # self._workspace_explorer.hide()
@@ -360,6 +374,13 @@ class SigmundAnalyst(QMainWindow):
             self._jupyter_console.change_directory(working_directory)
         self._toggle_dock_widget(self._jupyter_console, show=True)
         self._jupyter_console.execute_file(path)
+
+    def _execute_update_script(self, script):
+        """Shows the Jupyter console and runs the update script provided by
+        the updater in it.
+        """
+        self._toggle_dock_widget(self._jupyter_console, show=True)
+        self._jupyter_console.execute_code(script)
 
     def _find_in_files(self):
         file_list = []

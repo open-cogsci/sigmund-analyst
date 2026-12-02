@@ -119,6 +119,14 @@ class Settings(QObject):
     check_debounce_delay = SettingProperty(500, "Checking")
     check_interval_delay = SettingProperty(5000, "Checking")
     
+    # Updater
+    updater_enabled = SettingProperty(True, "Updater")
+    updater_prereleases = SettingProperty(False, "Updater")
+    updater_packages = SettingProperty(
+        'pyqt_code_editor, sigmund-mcp-relay, opensesame-extension-sigmund',
+        "Updater"
+    )
+    
     # Sigmund provider
     sigmund_review_actions = SettingProperty(True, "Sigmund")
     sigmund_link_to_workspace = SettingProperty(True, "Sigmund")
