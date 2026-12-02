@@ -2,4 +2,4 @@
 
 from ._settings import settings
 
-__version__ = '1.6.1'
+__version__ = '1.7.0'
