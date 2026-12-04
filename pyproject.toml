@@ -28,7 +28,7 @@ dependencies = [
     "qtpy",
     "pyqt6",
     "qtconsole",
-    "sigmund-mcp-relay>=0.3.0",
+    "sigmund-mcp-relay>=0.4.0",
     "tree-sitter",
     "tree-sitter-javascript",
     "tree-sitter-json",
