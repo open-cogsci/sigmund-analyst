@@ -139,33 +139,18 @@ class SigmundAnalyst(QMainWindow):
         self._updater.register_toolbar(self.toolbar)
         QTimer.singleShot(
             Updater.CHECK_DELAY, self._updater.check_for_updates)
-
-        # Restoring the geometry often crashes with a segfault, so for now we 
-        # just use this default
-        # just use this default
+        # Setting the visibility of components in this function doesn't take,
+        # presumably because the event loop needs to run first. Therefore we
+        # delay the call to this function by a singleShot timer.
+        QTimer.singleShot(0, self._set_component_visibility)
+        
+    def _set_component_visibility(self):
+        """Determines the initial visibility of the various components."""
         self._workspace_explorer.hide()
-        self._jupyter_console.hide()
+        self._jupyter_console.hide()        
         self._sigmund.hide()
         self._settings_panel.hide()
         self._updater.hide()
-        # # If we have no saved geometry/state, hide the docks by default
-        # if not settings.window_geometry or not settings.window_state:
-            # self._workspace_explorer.hide()
-            # self._jupyter_console.hide()
-            # self._settings_panel.hide()
-        # else:
-            # # Restore geometry and state
-            # try:
-                # geom = QByteArray.fromBase64(
-                    # settings.window_geometry.encode('utf-8')
-                # )
-                # state = QByteArray.fromBase64(
-                    # settings.window_state.encode('utf-8')
-                # )
-                # self.restoreGeometry(geom)
-                # self.restoreState(state)
-            # except Exception as e:
-                # logger.warning(f"Could not restore window geometry/state: {e}")
 
     def _setup_toolbar(self):
         """Setup the main toolbar with Material Design icons."""
