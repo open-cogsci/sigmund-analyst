@@ -470,6 +470,11 @@ class SigmundAnalyst(QMainWindow):
             
             
 def launch_app():
+    # OpenGL is broken in X2Go sessions, which breaks QWebEngine. Therefore,
+    # we explicitly check for this and disable the disable GPU rendering if
+    # necessary.
+    if os.environ.get("X2GO_SESSION") or os.environ.get("SSH_CONNECTION"):
+        os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")    
     app = QApplication(sys.argv)
     settings.set_font_family()
     window = SigmundAnalyst()
