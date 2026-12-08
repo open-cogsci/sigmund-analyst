@@ -174,10 +174,12 @@ class Base:
 
         cursor = QTextCursor(self.document())
 
-        # Move to the requested line
+        # Move to the start of the requested line. From position Start (which
+        # is the start of line 0), move down line_number blocks.
         cursor.movePosition(QTextCursor.Start)
-        cursor.movePosition(QTextCursor.NextBlock, QTextCursor.MoveAnchor,
-                            line_number - 1)
+        if line_number > 0:
+            cursor.movePosition(QTextCursor.NextBlock, QTextCursor.MoveAnchor,
+                                line_number)
 
         # Select the whole line for visibility
         cursor.select(QTextCursor.LineUnderCursor)
