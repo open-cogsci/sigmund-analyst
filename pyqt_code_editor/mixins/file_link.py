@@ -14,7 +14,9 @@ class FileLink:
     file on disk. By default, the editor is not linked to any file.
 
     A QFileSystemWatcher monitors the currently opened file. If the file is
-    changed on disk, the user is prompted to possibly reload. (See _on_file_changed.)
+    changed on disk, an unmodified editor is reloaded silently; only if the
+    buffer has unsaved changes is the user asked what to do. (See
+    _on_file_changed.)
     """
     file_saved = Signal(object, str)
     file_name_changed = Signal(object, str, str)
@@ -187,7 +189,10 @@ class FileLink:
     def _on_file_changed(self, changed_path: str):
         """
         Called by QFileSystemWatcher whenever the watched file changes on disk.
-        By default, offers the user to reload. If reloaded, calls open_file again.
+        If the buffer has no unsaved changes, it is reloaded silently, so that
+        external changes (for example edits made by an AI agent) show up
+        without a prompt. If there are unsaved changes, the user is asked
+        whether to reload (discarding them) or keep the buffer.
         """
         if not self._watch_file_changes:
             return
@@ -197,6 +202,12 @@ class FileLink:
             return
         # Only respond if it matches the current file
         if changed_path != self.code_editor_file_path:
+            return
+
+        if not self.modified:
+            # Nothing to lose: reload without bothering the user.
+            logger.info("Reloading unmodified file after external change.")
+            self._reload(changed_path)
             return
 
         self._watch_file_changes = False
@@ -209,25 +220,41 @@ class FileLink:
             QMessageBox.Yes
         )
         if reply == QMessageBox.Yes:
-            # Reload file
+            # Reload file (this also restores _watch_file_changes)
             logger.info("Reloading file after external change.")
-            try:
-                self.open_file(changed_path,
-                               encoding=self.code_editor_encoding)
-            except FileNotFoundError:
-                # When an open file is renamed, it may not exist anymore
-                old_path = self.code_editor_file_path
-                self.code_editor_file_path = None
-                self.file_name_changed.emit(self, old_path,
-                                            self.code_editor_file_path)
-                self.set_modified(True)
-                return
-        else:
-            logger.info("User chose not to reload. Re-watching file anyway.")
-            # Re-add the file to watcher so we keep listening for future changes
-            if self._file_watcher is not None:
-                self._file_watcher.addPath(changed_path)
+            self._reload(changed_path)
+            return
+        logger.info("User chose not to reload. Re-watching file anyway.")
+        # Re-add the file to watcher so we keep listening for future changes
+        if self._file_watcher is not None:
+            self._file_watcher.addPath(changed_path)
         self._watch_file_changes = True
+
+    def _reload(self, path) -> bool:
+        """Reload ``path`` into the editor. Returns True on success, or False
+        if the file could not be read (in which case the editor keeps its
+        current content and the file is re-watched so that later changes are
+        still picked up). Restores ``_watch_file_changes`` in all cases.
+        """
+        self._watch_file_changes = False
+        try:
+            self.open_file(path, encoding=self.code_editor_encoding)
+        except FileNotFoundError:
+            # When an open file is renamed or deleted, it may not exist anymore
+            old_path = self.code_editor_file_path
+            self.code_editor_file_path = None
+            self.file_name_changed.emit(self, old_path,
+                                        self.code_editor_file_path)
+            self.set_modified(True)
+            return False
+        except OSError as e:
+            logger.warning(f'Could not reload {path}: {e}')
+            if self._file_watcher is not None:
+                self._file_watcher.addPath(path)
+            return False
+        finally:
+            self._watch_file_changes = True
+        return True
         
     def unload(self):
         if self._file_watcher:
