@@ -28,6 +28,18 @@ no need to hop through ``asyncio.to_thread`` as well. (The MCP SDK requires
 tool functions to be coroutines, but a coroutine may block; the SDK runs each
 tool call in a worker thread.) Only ``execute_python`` and ``execute_shell``
 offload their blocking work, because they can take minutes.
+
+Code execution policy
+---------------------
+Whether, and how, code may be executed is not the server's own decision: it
+is a start argument (see ``EXECUTION_POLICIES``) chosen by the user through
+the relay widget's Configure button, and passed to ``make_mcp``. It is a
+constant for the lifetime of a session, so a running session never changes
+its mind about what it is allowed to do.
+
+This module does not read ``settings`` for the execution policy. Keeping the
+policy out of the global settings avoids two sources of truth that can drift
+apart, and makes the policy explicit in the server's interface.
 """
 
 import asyncio
@@ -53,6 +65,20 @@ ACTION_CANCELLED = 'I do not approve this action.'
 EXECUTION_TIMEOUT = 5 * 60  # seconds; same as the Sigmund chat widget
 MAX_SELECTED_TEXT = 20_000  # characters; guards against a full-file selection
 MAX_UNSAVED_BUFFER = 50_000  # characters; guards against huge unsaved buffers
+
+# Whether, and how, the execution tools may run code. A start argument of the
+# server, chosen by the user (see sigmund_mcp_relay_widget.pick_execution_policy).
+EXECUTION_DISABLED = 'disabled'  # tools exist, but refuse to run anything
+EXECUTION_CONFIRM = 'confirm'  # the user approves every command
+EXECUTION_ALLOW = 'allow'  # commands run without confirmation
+EXECUTION_POLICIES = (EXECUTION_DISABLED, EXECUTION_CONFIRM, EXECUTION_ALLOW)
+
+EXECUTION_REFUSED = (
+    'Code execution is not allowed: the user has disabled it for the '
+    'Sigmund Analyst server. Tell the user that code can only be run after '
+    'enabling it (Configure button next to "Execute Code" in the Sigmund '
+    'dock); do not retry.'
+)
 
 
 def _working_directory():
@@ -122,11 +148,7 @@ Qt's documented thread-safe way to hand work to another thread.
         return self.call(lambda: self._run_python(code))
 
     def confirm(self, code, language):
-        """Ask the user for confirmation on the GUI thread; blocks until answered.
-        Returns True without asking if action review is disabled.
-        """
-        if not settings.sigmund_mcp_relay_review_actions:
-            return True
+        """Ask the user for confirmation on the GUI thread; blocks until answered."""
         return self.call(lambda: self._run_confirm(code, language))
 
     # ------------------------------------------------------------------
@@ -157,8 +179,8 @@ Qt's documented thread-safe way to hand work to another thread.
         console = self._jupyter_console
         if console is None:
             return 'Code execution not supported: no Jupyter console found.'
-        if not self.confirm(code, 'python'):
-            return ACTION_CANCELLED
+        # Confirmation is the execution tool's job (make_mcp._confirm): it
+        # already applied the session's policy before handing the code here.
         app = self._app
         if hasattr(app, '_toggle_dock_widget'):
             app._toggle_dock_widget(console, show=True)
@@ -340,14 +362,52 @@ def make_mcp(editor_panel):
     """An MCP server that provides editor access and code execution for
     Sigmund Analyst.
 
+    Args:
+        editor_panel: the IDE's editor panel, whose state the editor tools
+            read and whose view they change.
+
     Returns a factory (called once per relay session by
     ``InProcessServerProvider``) that builds a fresh ``MCPServer``.
     """
     # Created on the GUI thread: all GUI interaction goes through this bridge.
     bridge = _GuiBridge(editor_panel)
 
-    def inner():
+    def inner(execution_policy=EXECUTION_CONFIRM):
         server = MCPServer("sigmund_analyst")
+
+        # Shown in the execution tools' descriptions, so that the agent knows
+        # the policy before it tries to run anything. It is passed to the
+        # decorator explicitly: a concatenated expression is not a docstring
+        # (Python only treats a string *literal* as __doc__), so a description
+        # built in the function body would silently be empty.
+        policy_note = {
+            EXECUTION_DISABLED: (
+                'Code execution is currently DISABLED by the user. Calling '
+                'this tool is refused; tell the user to enable it in the '
+                'Sigmund Analyst settings if they want code to be run.'),
+            EXECUTION_CONFIRM: (
+                'The user is asked to approve every command before it runs; a '
+                'refusal is not an error, and the command should not be '
+                'retried unless the user asks for it.'),
+            EXECUTION_ALLOW: (
+                'Commands run immediately, WITHOUT the user reviewing or '
+                'approving them. Be careful: prefer the least destructive '
+                'command that does the job, and never run anything the user '
+                'did not ask for.'),
+        }[execution_policy]
+        
+        def _confirm(code, language):
+            """The confirmation gate of the execution tools, for the session's
+            policy. Returns None if the command may run, or the message to
+            return instead (the user declined, or execution is disabled).
+            """
+            if execution_policy == EXECUTION_DISABLED:
+                return EXECUTION_REFUSED
+            if execution_policy == EXECUTION_ALLOW:
+                return None
+            if bridge.confirm(code, language):
+                return None
+            return ACTION_CANCELLED        
 
         # --------------------------------------------------------------
         # Editor tools (read-only or navigation only; they never change
@@ -461,42 +521,48 @@ def make_mcp(editor_panel):
         # --------------------------------------------------------------
         # Execution tools
         # --------------------------------------------------------------
-        @server.tool(annotations=ToolAnnotations(
-            read_only_hint=False,
-            destructive_hint=False,
-            idempotent_hint=False,
-            open_world_hint=False,
-        ))
-        async def execute_python(code: str) -> str:
-            """Execute Python code in Sigmund Analyst's Jupyter console.
+        execute_python_description = (
+            "Execute Python code in Sigmund Analyst's Jupyter console.\n\n"
+            "The code runs in the Jupyter kernel, in the current working "
+            "directory (the current project folder), and the console output "
+            "is returned.\n\n"
+            f"Execution policy for this session: {policy_note}")
+        execute_shell_description = (
+            "Execute a shell command and return its output.\n\n"
+            "The command runs with shell=True in the given working directory, "
+            "or in the current working directory (the current project folder) "
+            "if none is given. stdout and stderr are returned.\n\n"
+            f"Execution policy for this session: {policy_note}")
 
-            The code runs in the Jupyter kernel, in the current working
-            directory (the current project folder), and the console output
-            is returned. If action review is enabled in the settings, the
-            code is first shown in a confirmation dialog.
-            """
+        @server.tool(
+            description=execute_python_description,
+            annotations=ToolAnnotations(
+                read_only_hint=False,
+                destructive_hint=False,
+                idempotent_hint=False,
+                open_world_hint=False,
+            ))
+        async def execute_python(code: str) -> str:
             # The bridge blocks until the GUI thread has finished executing
             # the code, which can take minutes; keep the event loop free.
+            refusal = _confirm(code, 'python')
+            if refusal:
+                return refusal
             return await asyncio.to_thread(bridge.execute_python, code)
 
-        @server.tool(annotations=ToolAnnotations(
-            read_only_hint=False,
-            destructive_hint=False,
-            idempotent_hint=False,
-            open_world_hint=False,
-        ))
+        @server.tool(
+            description=execute_shell_description,
+            annotations=ToolAnnotations(
+                read_only_hint=False,
+                destructive_hint=False,
+                idempotent_hint=False,
+                open_world_hint=False,
+            ))
         async def execute_shell(code: str, timeout: int = 30,
                                 working_directory: str | None = None) -> str:
-            """Execute a shell command and return its output.
-
-            The command runs with shell=True in the given working directory,
-            or in the current working directory (the current project folder)
-            if none is given. stdout and stderr are returned. If action
-            review is enabled in the settings, the command is first shown in
-            a confirmation dialog.
-            """
-            if not bridge.confirm(code, 'shell'):
-                return ACTION_CANCELLED
+            refusal = _confirm(code, 'shell')
+            if refusal:
+                return refusal
             cwd = working_directory if working_directory else _working_directory()
 
             def run():

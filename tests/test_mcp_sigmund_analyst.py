@@ -12,16 +12,20 @@ destroyed: the IDE assumes the panel lives for the lifetime of the
 application, and tearing it down between tests leaves Qt in a fragile state.
 """
 import asyncio
+import functools
 import json
 import os
 import threading
+from unittest.mock import MagicMock
 
 import pytest
-from qtpy.QtCore import QEvent
+from qtpy.QtCore import QEvent, QTimer
 from qtpy.QtGui import QTextCursor
+from qtpy.QtWidgets import QApplication, QDialogButtonBox
 
 from pyqt_code_editor import settings
 from pyqt_code_editor.components.editor_panel import EditorPanel
+from pyqt_code_editor.components.sigmund_mcp_relay import sigmund_mcp_relay_widget
 from pyqt_code_editor.components.sigmund_mcp_relay.servers import (
     mcp_sigmund_analyst,
 )
@@ -88,16 +92,15 @@ class _PumpedSession:
         return self._run(self._session.list_tools())
 
 
-@pytest.fixture
-def mcp_session(clean_panel, qapp):
-    """An MCP client session connected to the server built by ``make_mcp``.
-    The server and the client's event loop run on a background thread, like
-    the relay agent does; the pytest thread remains the GUI thread.
+def _run_session(editor_panel, qapp, policy):
+    """Start a real MCP client/server pair over in-memory streams and return
+    (client session wrapper, server loop, done flag, thread). The server is
+    built for ``policy``.
     """
     import anyio
     from mcp.client.session import ClientSession
 
-    server = mcp_sigmund_analyst.make_mcp(clean_panel)()
+    server = mcp_sigmund_analyst.make_mcp(editor_panel)(policy)
     lowlevel = server._lowlevel_server
     holder = {}
 
@@ -130,15 +133,113 @@ def mcp_session(clean_panel, qapp):
             break
         threading.Event().wait(0.01)
     assert 'session' in holder, 'MCP session did not start'
+    return _PumpedSession(holder['session'], holder['loop'], qapp), holder, thread
 
-    yield _PumpedSession(holder['session'], holder['loop'], qapp)
 
+def _stop_session(session, holder, thread, qapp):
     # Shut the session down *before* the panel is touched again, so that
     # nothing on the background thread can reach a Qt object afterwards.
     holder['loop'].call_soon_threadsafe(holder['done'].set)
     thread.join(timeout=5)
     assert not thread.is_alive(), 'MCP background thread did not shut down'
     qapp.processEvents()
+
+
+@pytest.fixture
+def mcp_session(clean_panel, qapp):
+    """An MCP client session connected to a server with the default policy
+    (confirm). See ``policy_session`` for a specific policy.
+    """
+    session, holder, thread = _run_session(clean_panel, qapp,
+                                           mcp_sigmund_analyst.EXECUTION_CONFIRM)
+    yield session
+    _stop_session(session, holder, thread, qapp)
+
+
+@pytest.fixture
+def policy_session(qapp, tmp_path):
+    """Build a session for a given execution policy::
+
+        session, fake_console = policy_session('allow')
+
+    Each session gets its own EditorPanel, because the test fakes the
+    panel's ``window()`` (to stand in for the main window that owns the
+    Jupyter console) and that replacement must not leak into other tests.
+    The Jupyter console is a MagicMock, so execute_python can be observed
+    without a kernel. Like the real console, it emits ``execution_complete``
+    *after* ``execute_code`` has returned (through a zero-delay timer): the
+    server connects the signal and only then starts waiting, so a signal
+    emitted synchronously would arrive before anyone is listening, and the
+    server would wait for its 5-minute timeout.
+    """
+    created = []
+
+    def build(policy):
+        panel = EditorPanel()
+        panel.show()
+        qapp.processEvents()
+        console = MagicMock()
+        console.execution_complete = _FakeSignal()
+
+        def execute_code(code):
+            # A partial() is a real, bound callable; PyQt rejects the result
+            # of an unbound ``MagicMock.emit`` lookup (which is None) as a
+            # slot. The timer fires once the server's local event loop runs.
+            QTimer.singleShot(
+                0, functools.partial(console.execution_complete.emit,
+                                     f'ran: {code}', {}))
+
+        console.execute_code.side_effect = execute_code
+        panel.window = lambda: _FakeApp(console)
+        session, holder, thread = _run_session(panel, qapp, policy)
+        created.append((session, holder, thread, panel))
+        return session, console
+
+    yield build
+    for session, holder, thread, panel in created:
+        _stop_session(session, holder, thread, qapp)
+        for tab_widget in panel.central_splitter.tab_widgets():
+            for editor in tab_widget.editors():
+                editor.set_modified(False)
+            tab_widget.close_all_tabs()
+        panel.close()
+        panel.deleteLater()
+    qapp.processEvents()
+    qapp.sendPostedEvents(None, QEvent.DeferredDelete)
+    qapp.processEvents()
+
+
+class _FakeSignal:
+    """Just enough of a Qt signal for the bridge: connect/emit/disconnect."""
+
+    def __init__(self):
+        self._slots = []
+
+    def connect(self, slot):
+        self._slots.append(slot)
+
+    def disconnect(self, slot):
+        self._slots.remove(slot)
+
+    def emit(self, *args):
+        for slot in list(self._slots):
+            slot(*args)
+
+
+class _FakeApp:
+    """Stands in for the main window that owns the Jupyter console."""
+
+    def __init__(self, console):
+        self._jupyter_console = console
+
+
+class _NoSleep:
+    """Replaces ``time`` in the server module during tests: the half-second
+    pause before executing Python code only slows the tests down."""
+
+    @staticmethod
+    def sleep(_seconds):
+        pass
 
 
 def _write(tmp_path, name, text):
@@ -316,6 +417,180 @@ def test_many_rapid_calls(mcp_session, tmp_path):
         state = _state(mcp_session)
         assert state['selection']['start_line'] == start
         assert state['selection']['end_line'] == start + 4
+
+
+# ----------------------------------------------------------------------
+# Code execution policy
+# ----------------------------------------------------------------------
+@pytest.mark.parametrize('policy', mcp_sigmund_analyst.EXECUTION_POLICIES)
+def test_policy_is_stated_in_tool_description(policy_session, policy):
+    """The agent learns the policy from the tool description, before it runs
+    anything."""
+    session, _ = policy_session(policy)
+    tools = {t.name: t for t in session.list_tools().tools}
+    note = {
+        'disabled': 'DISABLED',
+        'confirm': 'approve every command',
+        'allow': 'WITHOUT the user reviewing',
+    }[policy]
+    for name in ('execute_python', 'execute_shell'):
+        assert note in (tools[name].description or ''), (name, policy)
+
+
+@pytest.mark.parametrize('code_tool', ['execute_python', 'execute_shell'])
+def test_policy_disabled_refuses_without_touching_the_system(
+        policy_session, code_tool, monkeypatch):
+    session, console = policy_session('disabled')
+    text = _text(session.call_tool(code_tool, {'code': 'print(1)'}))
+    assert text == mcp_sigmund_analyst.EXECUTION_REFUSED
+    # Nothing was executed: no kernel was touched ...
+    console.execute_code.assert_not_called()
+    # ... and no shell command was run.
+    fake_run = MagicMock(side_effect=AssertionError('the shell was used'))
+    monkeypatch.setattr(mcp_sigmund_analyst.subprocess, 'run', fake_run)
+    session.call_tool(code_tool, {'code': 'echo hi'})
+    fake_run.assert_not_called()
+
+
+def test_policy_confirm_asks_and_runs_when_approved(policy_session, monkeypatch):
+    session, console = policy_session('confirm')
+    asked = []
+
+    def fake_confirm(self, code, language):
+        asked.append((code, language))
+        return True
+
+    monkeypatch.setattr(mcp_sigmund_analyst._GuiBridge, '_run_confirm', fake_confirm)
+    # The half-second pause before executing is pointless in a test.
+    monkeypatch.setattr(mcp_sigmund_analyst, 'time', _NoSleep)
+    text = _text(session.call_tool('execute_python', {'code': 'print(1)'}))
+    assert asked == [('print(1)', 'python')]
+    console.execute_code.assert_called_once_with('print(1)')
+    assert '<output>\nran: print(1)\n</output>' in text
+
+
+def test_policy_confirm_declined_command_is_cancelled(policy_session, monkeypatch):
+    session, console = policy_session('confirm')
+    monkeypatch.setattr(mcp_sigmund_analyst._GuiBridge, '_run_confirm',
+                        lambda self, code, language: False)
+    text = _text(session.call_tool('execute_python', {'code': 'print(1)'}))
+    # A declined command is not the same as execution being disabled
+    assert text == mcp_sigmund_analyst.ACTION_CANCELLED
+    console.execute_code.assert_not_called()
+
+
+def test_policy_allow_runs_without_asking(policy_session, monkeypatch):
+    session, console = policy_session('allow')
+    monkeypatch.setattr(
+        mcp_sigmund_analyst._GuiBridge, '_run_confirm',
+        lambda self, code, language: pytest.fail('confirmation dialog was shown'))
+    monkeypatch.setattr(mcp_sigmund_analyst, 'time', _NoSleep)
+    text = _text(session.call_tool('execute_python', {'code': 'print(1)'}))
+    console.execute_code.assert_called_once_with('print(1)')
+    assert '<output>\nran: print(1)\n</output>' in text
+
+
+def test_policy_allow_runs_shell_without_asking(policy_session):
+    session, _ = policy_session('allow')
+    text = _text(session.call_tool('execute_shell', {'code': 'echo policy-ok'}))
+    assert 'policy-ok' in text
+
+
+def test_policy_confirm_shell_declined(policy_session, monkeypatch):
+    session, _ = policy_session('confirm')
+    monkeypatch.setattr(mcp_sigmund_analyst._GuiBridge, '_run_confirm',
+                        lambda self, code, language: False)
+    text = _text(session.call_tool('execute_shell', {'code': 'echo should-not-run'}))
+    assert text == mcp_sigmund_analyst.ACTION_CANCELLED
+
+
+def test_editor_tools_ignore_the_policy(policy_session, tmp_path):
+    """Disabling code execution must not disable the editor tools."""
+    session, _ = policy_session('disabled')
+    path = _write(tmp_path, 'foo.py', 'a = 1\n')
+    text = _text(session.call_tool('open_file', {'path': path}))
+    assert text == f'Opened {path}'
+    assert _state(session)['active_file'] == path
+
+
+# ----------------------------------------------------------------------
+# The policy picker
+# ----------------------------------------------------------------------
+def test_policy_dialog_defaults_to_confirm(qapp):
+    dialog = sigmund_mcp_relay_widget.ExecutionPolicyDialog()
+    ok = dialog._buttons.button(QDialogButtonBox.Ok)
+    dialog.show()
+    qapp.processEvents()
+    try:
+        assert dialog.policy() == 'confirm'
+        assert ok.isEnabled()
+        assert not dialog._ack.isVisible()
+    finally:
+        dialog.close()
+
+
+def test_policy_dialog_requires_acknowledgement_for_unconfirmed(qapp):
+    dialog = sigmund_mcp_relay_widget.ExecutionPolicyDialog(current='confirm')
+    ok = dialog._buttons.button(QDialogButtonBox.Ok)
+    dialog.show()
+    try:
+        dialog._radios['allow'].setChecked(True)
+        qapp.processEvents()
+        assert dialog.policy() == 'allow'
+        # Not acknowledged yet: the unsafe choice cannot be accepted
+        assert not ok.isEnabled()
+        assert dialog._ack.isVisible()
+        dialog._ack.setChecked(True)
+        assert ok.isEnabled()
+        # Switching away removes the requirement again
+        dialog._radios['disabled'].setChecked(True)
+        qapp.processEvents()
+        assert ok.isEnabled()
+        assert not dialog._ack.isVisible()
+    finally:
+        dialog.close()
+
+
+def test_policy_dialog_preselects_the_current_policy(qapp):
+    for policy in mcp_sigmund_analyst.EXECUTION_POLICIES:
+        dialog = sigmund_mcp_relay_widget.ExecutionPolicyDialog(current=policy)
+        try:
+            assert dialog.policy() == policy
+        finally:
+            dialog.close()
+
+
+def test_pick_execution_policy_cancel_returns_none(monkeypatch):
+    """Cancelling leaves the server unconfigured (None), whatever is selected."""
+    monkeypatch.setattr(sigmund_mcp_relay_widget.ExecutionPolicyDialog, 'exec',
+                        lambda self: sigmund_mcp_relay_widget.QDialog.Rejected)
+    assert sigmund_mcp_relay_widget.pick_execution_policy('allow') is None
+
+
+def test_pick_execution_policy_returns_the_choice(monkeypatch):
+    monkeypatch.setattr(sigmund_mcp_relay_widget.ExecutionPolicyDialog, 'exec',
+                        lambda self: sigmund_mcp_relay_widget.QDialog.Accepted)
+    monkeypatch.setattr(sigmund_mcp_relay_widget.ExecutionPolicyDialog, 'policy',
+                        lambda self: 'disabled')
+    assert sigmund_mcp_relay_widget.pick_execution_policy() == 'disabled'
+
+
+def test_provider_is_registered_with_the_policy_as_argument(qapp, clean_panel):
+    """The widget registers the server with an args_provider, so that it gets
+    a Configure row, and passes the chosen policy to the factory."""
+    widget = sigmund_mcp_relay_widget.SigmundMCPRelayWidget.__new__(
+        sigmund_mcp_relay_widget.SigmundMCPRelayWidget)
+    widget._editor_panel = clean_panel
+    provider = widget.providers()['sigmund-analyst']
+    assert callable(provider.args_provider)
+    assert provider.args_unresolved_description
+    assert provider.args_settings is sigmund_mcp_relay_widget.MCP_ARGS_SETTINGS
+    assert not provider.args_resolved
+
+
+def test_old_review_setting_is_gone():
+    """The policy replaces the old confirm checkbox; the two must not coexist."""
+    assert not hasattr(settings, 'sigmund_mcp_relay_review_actions')
 
 
 # ----------------------------------------------------------------------
