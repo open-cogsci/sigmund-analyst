@@ -15,6 +15,15 @@ cannot see. The editor tools deliberately do not write file contents; the
 filesystem server is responsible for that, and the editor reload policy (see
 ``mixins/file_link.py``) picks up external changes.
 
+The kernel tools (``list_available_python_kernels``, ``start_python_kernel``,
+``active_python_kernel``) give the agent the same control over the Jupyter
+console's kernels that the user has through its kernel menu: see which
+environments are available, start one in a new tab, and find out which kernel
+is active. Starting a kernel from a Python executable goes through
+``components/jupyter_console/kernel_installer``, which installs ipykernel into
+the environment if needed (with ``pip``, or ``uv pip`` for an environment
+without pip).
+
 Threading: the in-process MCP server runs on the relay agent's QThread, while
 the editor panel and the Jupyter console live on the GUI thread. All GUI
 interaction is therefore marshalled through ``_GuiBridge``, a QObject that
@@ -27,7 +36,9 @@ The editor tools are plain blocking calls: they are instantaneous, so there is
 no need to hop through ``asyncio.to_thread`` as well. (The MCP SDK requires
 tool functions to be coroutines, but a coroutine may block; the SDK runs each
 tool call in a worker thread.) Only ``execute_python`` and ``execute_shell``
-offload their blocking work, because they can take minutes.
+offload their blocking work, because they can take minutes, and
+``start_python_kernel`` does so for a Python executable, because installing
+ipykernel into the environment can take minutes as well.
 
 Code execution policy
 ---------------------
@@ -57,6 +68,7 @@ from qtpy.QtGui import QTextCursor
 from qtpy.QtWidgets import QDialog
 
 from .... import settings
+from ...jupyter_console import kernel_installer
 from ...sigmund.confirm_run_code_dialog import ConfirmRunCodeDialog
 
 logger = logging.getLogger(__name__)
@@ -152,6 +164,38 @@ Qt's documented thread-safe way to hand work to another thread.
         return self.call(lambda: self._run_confirm(code, language))
 
     # ------------------------------------------------------------------
+    # Kernel tools (see make_mcp): the console lives on the GUI thread.
+    # ------------------------------------------------------------------
+    def list_python_kernels(self):
+        """The names of the Python kernels that the user can pick from the
+        console's kernel menu. Blocks until the GUI thread has answered.
+        """
+        return self.call(self._list_python_kernels)
+
+    def active_kernel_info(self):
+        """A dict describing the active kernel, or None if there is none."""
+        return self.call(self._active_kernel_info)
+
+    def start_installed_kernel(self, name):
+        """Open a console tab for the installed kernelspec ``name``."""
+        return self.call(lambda: self._start_installed_kernel(name))
+
+    def add_prepared_kernel(self, result):
+        """Open a console tab for an environment that was prepared off the
+        GUI thread (see ``kernel_installer.prepare_environment``).
+        """
+        return self.call(lambda: self._add_prepared_kernel(result))
+
+    def resolve_kernel_target(self, target):
+        """What ``target`` refers to for ``start_python_kernel``: ``(kind,
+        value, console)`` as documented for
+        ``kernel_installer.resolve_python_kernel`` (plus the console, for
+        the off-thread preparation step), or None if there is no Jupyter
+        console. Blocks until the GUI thread has answered.
+        """
+        return self.call(lambda: self._resolve_kernel_target(target))
+
+    # ------------------------------------------------------------------
     # Slots: always run on the GUI thread
     # ------------------------------------------------------------------
     @property
@@ -212,6 +256,56 @@ Qt's documented thread-safe way to hand work to another thread.
 {holder["output"]}
 </output>
 '''
+
+    def _list_python_kernels(self):
+        console = self._jupyter_console
+        return [] if console is None else console.list_python_kernels()
+
+    def _active_kernel_info(self):
+        console = self._jupyter_console
+        return None if console is None else console.active_kernel_info()
+
+    def _start_installed_kernel(self, name):
+        console = self._jupyter_console
+        if console is None:
+            return None
+        # The menu may be stale: a kernelspec of this name can have been
+        # registered since the last refresh (e.g. by the ipykernel installer
+        # of another running instance).
+        if name not in console.available_kernels:
+            console.refresh_kernel_menu()
+        tab = console.add_console_tab(name)
+        if tab is None:
+            return None
+        self._show_console()
+        return tab
+
+    def _add_prepared_kernel(self, result):
+        console = self._jupyter_console
+        if console is None:
+            return None
+        tab = console.add_prepared_kernel(result)
+        if tab is None:
+            return None
+        self._show_console()
+        return tab
+
+    def _resolve_kernel_target(self, target):
+        console = self._jupyter_console
+        if console is None:
+            return None
+        # Make sure newly registered environments are seen: the menu (and
+        # with it ``console.available_kernels``) is only refreshed when it
+        # is rebuilt.
+        console.refresh_kernel_menu()
+        kind, value = kernel_installer.resolve_python_kernel(
+            target, console.available_kernels, base_directory=_working_directory())
+        return kind, value, console
+
+    def _show_console(self):
+        app = self._app
+        if hasattr(app, '_toggle_dock_widget'):
+            app._toggle_dock_widget(self._jupyter_console, show=True)
 
 
 # ----------------------------------------------------------------------
@@ -517,6 +611,130 @@ def make_mcp(editor_panel):
             except FileNotFoundError:
                 return f'File not found: {_resolve_path(path)}'
             return f'Revealed lines {first}-{last} of {opened}'
+
+        # --------------------------------------------------------------
+        # Kernel tools
+        # --------------------------------------------------------------
+        # Starting a kernel goes through the same gate as executing code:
+        # a kernel is only useful to run code in, so allowing it while code
+        # execution is disabled would be misleading.
+        start_python_kernel_description = (
+            "Start a new Python kernel in Sigmund Analyst's Jupyter console, "
+            "in a new tab that becomes the active kernel (the kernel that "
+            "execute_python uses).\n\n"
+            "The argument is either the name of an available kernel (see "
+            "list_available_python_kernels) or the path of a Python "
+            "executable. For an executable, ipykernel is installed into the "
+            "environment if it is missing, which can take a while; the "
+            "environment is started once and not remembered, so it does not "
+            "appear in the kernel menu.\n\n"
+            f"Execution policy for this session: {policy_note}")
+        @server.tool(annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ))
+        async def list_available_python_kernels() -> list[str]:
+            """List the Python kernels that are available in Sigmund Analyst's
+            Jupyter console.
+
+            These are the same environments that the user sees when clicking
+            the 'Add new kernel' button (the plus button) of the Jupyter
+            console. Each name can be passed to ``start_python_kernel``.
+
+            Returns a list of kernel names (kernelspec names, which are
+            unique; the menu may show them under a display name).
+            """
+            return bridge.list_python_kernels()
+
+        @server.tool(annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ))
+        async def active_python_kernel() -> dict:
+            """Return information about the Python kernel that is currently
+            active in Sigmund Analyst's Jupyter console, i.e. the kernel that
+            ``execute_python`` runs code in.
+
+            Call this to find out which environment code will run in, for
+            example to check that a package is available there, or to see
+            which other kernels are open.
+
+            Returns a dict with:
+            - name: the kernel name, as accepted by ``start_python_kernel``;
+              None for a kernel that was started from a Python executable
+              without a name (not remembered)
+            - display_name: the name shown on the console tab
+            - python_executable: path of the interpreter that runs the kernel
+            - language: 'python'
+            - kernel_pid: process id of the kernel process, or None if it is
+              not running
+            - tab_title, tab_index: the console tab of this kernel
+            - tab_count: the number of open console tabs
+            - other_kernels: the tab titles of the other open kernels
+
+            Returns an empty dict if there is no Jupyter console.
+            """
+            info = bridge.active_kernel_info()
+            return info if info is not None else {}
+
+        @server.tool(
+            description=start_python_kernel_description,
+            annotations=ToolAnnotations(
+                read_only_hint=False,
+                destructive_hint=False,
+                idempotent_hint=False,
+                open_world_hint=True,
+            ))
+        async def start_python_kernel(
+                name_or_python_executable: str) -> str:
+            target = (name_or_python_executable or '').strip()
+            if not target:
+                return 'No kernel name or Python executable given.'
+            refusal = _confirm(f'start the Python kernel {target!r}', 'python')
+            if refusal:
+                return refusal
+            # Resolving reads the kernel list and the project folder, both of
+            # which belong to the GUI thread.
+            resolved = bridge.resolve_kernel_target(target)
+            if resolved is None:
+                return ('Kernels cannot be started: no Jupyter console was '
+                        'found.')
+            kind, value, console = resolved
+            if kind is None:
+                available = bridge.list_python_kernels()
+                return (
+                    f'No Python kernel or executable found for {target!r}. '
+                    + ('Available kernels: ' + ', '.join(available)
+                       if available else 'No kernels are installed.')
+                    + ' A Python executable can be given as a path.')
+            if kind == 'kernel':
+                tab = bridge.start_installed_kernel(value)
+                if tab is None:
+                    return f'Could not start kernel {value!r}.'
+                return (f'Started kernel {tab.kernel_name!r} '
+                        f'({tab.python_executable}) in a new console tab. '
+                        'It is now the active kernel of execute_python.')
+            # A Python executable: prepare it (ipykernel is installed if
+            # needed) off the GUI thread, then open the tab on it. Like the
+            # 'Select Python executable' flow with the name dialog cancelled,
+            # the environment is not remembered.
+            try:
+                result = await asyncio.to_thread(
+                    console.prepare_kernel_off_thread, value)
+            except (kernel_installer.KernelSetupError, RuntimeError) as e:
+                # RuntimeError: another environment is being prepared
+                return f'Could not start kernel from {value}: {e}'
+            tab = bridge.add_prepared_kernel(result)
+            if tab is None:
+                return f'Could not start kernel from {value}.'
+            return (f'Started a kernel from {value} in a new console tab '
+                    '(the environment is not remembered, so it will not '
+                    'appear in the kernel menu). '
+                    'It is now the active kernel of execute_python.')
 
         # --------------------------------------------------------------
         # Execution tools

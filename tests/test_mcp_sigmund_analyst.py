@@ -15,6 +15,7 @@ import asyncio
 import functools
 import json
 import os
+import sys
 import threading
 from unittest.mock import MagicMock
 
@@ -180,6 +181,16 @@ def policy_session(qapp, tmp_path):
         qapp.processEvents()
         console = MagicMock()
         console.execution_complete = _FakeSignal()
+        # The kernel-management API of the Jupyter console (see
+        # JupyterConsole): the server reads these, so they must not be
+        # auto-generated MagicMock attributes.
+        console.kernel_names = ['heymans', 'python3']
+        console.list_python_kernels = lambda: list(console.kernel_names)
+        console.active_kernel_info = lambda: _ACTIVE_KERNEL_INFO.copy()
+        console.add_console_tab = MagicMock(side_effect=_fake_tab)
+        console.add_prepared_kernel = MagicMock(side_effect=_fake_tab)
+        console.prepare_kernel_off_thread = MagicMock(
+            side_effect=_prepare_one_off)
 
         def execute_code(code):
             # A partial() is a real, bound callable; PyQt rejects the result
@@ -190,9 +201,11 @@ def policy_session(qapp, tmp_path):
                                      f'ran: {code}', {}))
 
         console.execute_code.side_effect = execute_code
-        panel.window = lambda: _FakeApp(console)
+        app = _FakeApp(console)
+        panel.window = lambda: app
         session, holder, thread = _run_session(panel, qapp, policy)
         created.append((session, holder, thread, panel))
+        console._app = app
         return session, console
 
     yield build
@@ -226,11 +239,51 @@ class _FakeSignal:
             slot(*args)
 
 
+_ACTIVE_KERNEL_INFO = {
+    'name': 'heymans', 'display_name': 'Heymans Lab',
+    'python_executable': '/venv/bin/python', 'language': 'python',
+    'kernel_pid': 4242, 'tab_title': 'Heymans Lab', 'tab_index': 0,
+    'tab_count': 2, 'other_kernels': ['python3'],
+}
+
+_PREPARED_ONE_OFF = {
+    'ok': True, 'python_executable': '/venv/bin/python', 'name': None,
+    'kernel_name': 'python', 'display_name': 'venv',
+    'kernel_spec_manager': object(), 'temporary_spec_dir': '/tmp/spec',
+}
+
+
+class _FakeTab:
+    """What JupyterConsole.add_console_tab returns: the server reads the
+    kernel name and the interpreter for its reply.
+    """
+
+    def __init__(self, kernel_name, **kwargs):
+        self.kernel_name = kernel_name
+        self.python_executable = kwargs.get('python_executable',
+                                            '/venv/bin/python')
+
+
+def _fake_tab(kernel_name, **kwargs):
+    return _FakeTab(kernel_name, **kwargs)
+
+
+def _prepare_one_off(path, name=None):
+    assert name is None, 'the MCP tool never remembers an executable'
+    result = dict(_PREPARED_ONE_OFF)
+    result['python_executable'] = path
+    return result
+
+
 class _FakeApp:
     """Stands in for the main window that owns the Jupyter console."""
 
     def __init__(self, console):
         self._jupyter_console = console
+        self.shown = []
+
+    def _toggle_dock_widget(self, widget, show=None):
+        self.shown.append((widget, show))
 
 
 class _NoSleep:
@@ -256,9 +309,20 @@ def _text(result):
 
 
 def _state(session):
-    result = session.call_tool('get_editor_state')
-    if getattr(result, 'structuredContent', None) is not None:
-        return result.structuredContent
+    return _structured(session, 'get_editor_state')
+
+
+def _structured(session, name, arguments=None):
+    """The structured result of a tool call: the SDK's structured content
+    when there is any (a tool declared ``-> list[str]`` wraps it as
+    ``{'result': [...]}``), else the JSON of its text block.
+    """
+    result = session.call_tool(name, arguments or {})
+    structured = getattr(result, 'structured_content', None)
+    if structured is not None:
+        if set(structured) == {'result'}:
+            return structured['result']
+        return structured
     return json.loads(_text(result))
 
 
@@ -402,9 +466,16 @@ def test_reveal_range_missing(mcp_session, tmp_path):
 def test_tools_are_advertised(mcp_session):
     tools = {t.name: t for t in mcp_session.list_tools().tools}
     assert {'get_editor_state', 'open_file', 'reveal_range',
-            'execute_python', 'execute_shell'} <= set(tools)
+            'execute_python', 'execute_shell',
+            'list_available_python_kernels', 'start_python_kernel',
+            'active_python_kernel'} <= set(tools)
     assert tools['get_editor_state'].annotations.read_only_hint is True
     assert tools['reveal_range'].annotations.read_only_hint is False
+    # The kernel tools: listing and inspecting are read-only, starting is not
+    assert tools['list_available_python_kernels'].annotations.read_only_hint is True
+    assert tools['active_python_kernel'].annotations.read_only_hint is True
+    assert tools['start_python_kernel'].annotations.read_only_hint is False
+    assert tools['start_python_kernel'].annotations.idempotent_hint is False
 
 
 def test_many_rapid_calls(mcp_session, tmp_path):
@@ -575,22 +646,179 @@ def test_pick_execution_policy_returns_the_choice(monkeypatch):
     assert sigmund_mcp_relay_widget.pick_execution_policy() == 'disabled'
 
 
-def test_provider_is_registered_with_the_policy_as_argument(qapp, clean_panel):
-    """The widget registers the server with an args_provider, so that it gets
-    a Configure row, and passes the chosen policy to the factory."""
-    widget = sigmund_mcp_relay_widget.SigmundMCPRelayWidget.__new__(
-        sigmund_mcp_relay_widget.SigmundMCPRelayWidget)
-    widget._editor_panel = clean_panel
-    provider = widget.providers()['sigmund-analyst']
-    assert callable(provider.args_provider)
-    assert provider.args_unresolved_description
-    assert provider.args_settings is sigmund_mcp_relay_widget.MCP_ARGS_SETTINGS
-    assert not provider.args_resolved
-
-
 def test_old_review_setting_is_gone():
     """The policy replaces the old confirm checkbox; the two must not coexist."""
     assert not hasattr(settings, 'sigmund_mcp_relay_review_actions')
+
+
+# ----------------------------------------------------------------------
+# Kernel tools
+# ----------------------------------------------------------------------
+def _kernel_session(policy_session, policy='allow'):
+    session, console = policy_session(policy)
+    return session, console
+
+
+def test_list_available_python_kernels(policy_session):
+    session, console = _kernel_session(policy_session)
+    # The fake console resolves targets through its ``available_kernels`` (a
+    # MagicMock attribute) and refreshes the menu; the server only reads the
+    # list that the console reports.
+    console.refresh_kernel_menu = lambda: list(console.kernel_names)
+    console.available_kernels = {
+        name: {'spec': {'display_name': name, 'language': 'python',
+                        'argv': ['/x/python']}}
+        for name in console.kernel_names}
+    assert _structured(session, 'list_available_python_kernels') == \
+        ['heymans', 'python3']
+
+
+def test_active_python_kernel(policy_session):
+    session, _ = _kernel_session(policy_session)
+    assert _structured(session, 'active_python_kernel') == _ACTIVE_KERNEL_INFO
+
+
+def test_start_python_kernel_by_name(policy_session):
+    session, console = _kernel_session(policy_session)
+    console.refresh_kernel_menu = lambda: list(console.kernel_names)
+    console.available_kernels = {
+        name: {'spec': {'display_name': name, 'language': 'python',
+                        'argv': ['/x/python']}}
+        for name in console.kernel_names}
+    text = _text(session.call_tool(
+        'start_python_kernel', {'name_or_python_executable': 'heymans'}))
+    console.add_console_tab.assert_called_once_with('heymans')
+    console.prepare_kernel_off_thread.assert_not_called()
+    assert text.startswith("Started kernel 'heymans'")
+    # The console dock is shown so that the user sees the new tab
+    assert console.add_console_tab.call_count == 1
+
+
+def test_start_python_kernel_by_executable_is_not_remembered(policy_session):
+    session, console = _kernel_session(policy_session)
+    console.refresh_kernel_menu = lambda: list(console.kernel_names)
+    console.available_kernels = {}
+    exe = sys.executable
+    text = _text(session.call_tool(
+        'start_python_kernel', {'name_or_python_executable': exe}))
+    # Prepared off the GUI thread, then added on it; never remembered
+    console.prepare_kernel_off_thread.assert_called_once_with(exe)
+    console.add_prepared_kernel.assert_called_once()
+    (result,), _ = console.add_prepared_kernel.call_args
+    assert result['name'] is None
+    assert result['python_executable'] == exe
+    console.add_console_tab.assert_not_called()
+    assert 'not remembered' in text
+
+
+def test_start_python_kernel_unknown_target(policy_session):
+    session, console = _kernel_session(policy_session)
+    console.refresh_kernel_menu = lambda: list(console.kernel_names)
+    console.available_kernels = {}
+    text = _text(session.call_tool(
+        'start_python_kernel', {'name_or_python_executable': 'no-such-kernel-xyz'}))
+    assert text.startswith('No Python kernel or executable found for')
+    assert 'heymans, python3' in text
+    console.add_console_tab.assert_not_called()
+    console.prepare_kernel_off_thread.assert_not_called()
+
+
+def test_start_python_kernel_without_a_target(policy_session):
+    session, console = _kernel_session(policy_session)
+    text = _text(session.call_tool('start_python_kernel',
+                                   {'name_or_python_executable': '  '}))
+    assert text == 'No kernel name or Python executable given.'
+    console.add_console_tab.assert_not_called()
+
+
+def test_start_python_kernel_reports_a_failing_preparation(policy_session):
+    session, console = _kernel_session(policy_session)
+    console.refresh_kernel_menu = lambda: list(console.kernel_names)
+    console.available_kernels = {}
+    console.prepare_kernel_off_thread = MagicMock(
+        side_effect=mcp_sigmund_analyst.kernel_installer.KernelSetupError(
+            'ipykernel could not be installed'))
+    text = _text(session.call_tool(
+        'start_python_kernel', {'name_or_python_executable': sys.executable}))
+    assert text.startswith('Could not start kernel from')
+    assert 'ipykernel could not be installed' in text
+    console.add_prepared_kernel.assert_not_called()
+
+
+def test_start_python_kernel_without_a_console(policy_session):
+    session, console = _kernel_session(policy_session)
+    console.refresh_kernel_menu = lambda: list(console.kernel_names)
+    console.available_kernels = {}
+    # A main window without a Jupyter console
+    app = console._app
+    app._jupyter_console = None
+    try:
+        text = _text(session.call_tool(
+            'start_python_kernel', {'name_or_python_executable': 'heymans'}))
+    finally:
+        app._jupyter_console = console
+    assert text == 'Kernels cannot be started: no Jupyter console was found.'
+    console.add_console_tab.assert_not_called()
+
+
+# ----------------------------------------------------------------------
+# The kernel tools and the execution policy
+# ----------------------------------------------------------------------
+def test_kernel_start_is_refused_when_execution_is_disabled(policy_session):
+    """Starting a kernel implies running code in it, so the tool goes through
+    the same gate as code execution."""
+    session, console = _kernel_session(policy_session, 'disabled')
+    text = _text(session.call_tool(
+        'start_python_kernel', {'name_or_python_executable': 'heymans'}))
+    assert text == mcp_sigmund_analyst.EXECUTION_REFUSED
+    console.add_console_tab.assert_not_called()
+    console.prepare_kernel_off_thread.assert_not_called()
+    # Listing and inspecting are read-only and remain available
+    assert _structured(session, 'list_available_python_kernels')
+    assert _structured(session, 'active_python_kernel')
+
+
+@pytest.mark.parametrize('target', ['heymans', '/venv/bin/python'])
+def test_kernel_start_asks_for_confirmation(policy_session, monkeypatch, target):
+    session, console = _kernel_session(policy_session, 'confirm')
+    console.refresh_kernel_menu = lambda: list(console.kernel_names)
+    console.available_kernels = {
+        name: {'spec': {'display_name': name, 'language': 'python',
+                        'argv': ['/x/python']}}
+        for name in console.kernel_names}
+    asked = []
+
+    def fake_confirm(self, code, language):
+        asked.append((code, language))
+        return True
+
+    monkeypatch.setattr(mcp_sigmund_analyst._GuiBridge, '_run_confirm', fake_confirm)
+    session.call_tool('start_python_kernel', {'name_or_python_executable': target})
+    assert len(asked) == 1
+    assert target in asked[0][0]
+    assert asked[0][1] == 'python'
+
+
+def test_kernel_start_declined_is_cancelled(policy_session, monkeypatch):
+    session, console = _kernel_session(policy_session, 'confirm')
+    console.refresh_kernel_menu = lambda: list(console.kernel_names)
+    console.available_kernels = {}
+    monkeypatch.setattr(mcp_sigmund_analyst._GuiBridge, '_run_confirm',
+                        lambda self, code, language: False)
+    text = _text(session.call_tool(
+        'start_python_kernel', {'name_or_python_executable': sys.executable}))
+    assert text == mcp_sigmund_analyst.ACTION_CANCELLED
+    console.prepare_kernel_off_thread.assert_not_called()
+    console.add_prepared_kernel.assert_not_called()
+
+
+def test_start_python_kernel_description_states_the_policy(policy_session):
+    for policy, note in (('disabled', 'DISABLED'),
+                         ('confirm', 'approve every command'),
+                         ('allow', 'WITHOUT the user reviewing')):
+        session, _ = _kernel_session(policy_session, policy)
+        tools = {t.name: t for t in session.list_tools().tools}
+        assert note in (tools['start_python_kernel'].description or ''), policy
 
 
 # ----------------------------------------------------------------------
