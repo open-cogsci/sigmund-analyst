@@ -16,7 +16,19 @@ logger = logging.getLogger(__name__)
 
 
 class JupyterConsoleTab(QWidget):
-    """Individual tab containing a Jupyter console with its own kernel"""
+    """Individual tab containing a Jupyter console with its own kernel
+
+    execution_complete(output, result) is emitted once per executed cell,
+    when the kernel reports that it is idle. ``output`` is the text output
+    (stdout, stderr, errors and the ``text/plain`` representations of
+    results and rich displays, joined with newlines). ``result`` is a dict
+    with ``parts``: the raw iopub content dicts of the output messages, in
+    order. Rich output is in there, untouched: a figure drawn with the
+    inline matplotlib backend is a ``display_data`` part whose
+    ``data['image/png']`` holds the base64 PNG (the Sigmund Analyst MCP
+    server returns these to the agent; see
+    ``sigmund_mcp_relay/servers/mcp_sigmund_analyst.py``).
+    """""
 
     execution_complete = Signal(str, object)  # Signal for output interception
     workspace_updated = Signal(dict)  # Signal for workspace updates
@@ -211,7 +223,10 @@ class JupyterConsoleTab(QWidget):
                 if msg_type == 'stream':
                     output = content.get('text', '')
                 elif msg_type == 'display_data':
-                    output = str(content.get('data', {}).get('text/plain', ''))
+                    # A figure has no useful text/plain representation
+                    # beyond '<Figure size ... with ... Axes>' (and a bare
+                    # part may have none at all).
+                    output = content.get('data', {}).get('text/plain') or ''
                 else:  # error
                     output = '\n'.join(content.get('traceback', []))
                 

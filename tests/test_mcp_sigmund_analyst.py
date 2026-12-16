@@ -172,6 +172,10 @@ def policy_session(qapp, tmp_path):
     server connects the signal and only then starts waiting, so a signal
     emitted synchronously would arrive before anyone is listening, and the
     server would wait for its 5-minute timeout.
+
+    ``console.execution_results`` maps code to the ``(output, result)`` that
+    its execution emits; code that is not in it emits ``('ran: <code>', {})``
+    (text only, like a console without rich output).
     """
     created = []
 
@@ -181,6 +185,7 @@ def policy_session(qapp, tmp_path):
         qapp.processEvents()
         console = MagicMock()
         console.execution_complete = _FakeSignal()
+        console.execution_results = {}
         # The kernel-management API of the Jupyter console (see
         # JupyterConsole): the server reads these, so they must not be
         # auto-generated MagicMock attributes.
@@ -196,9 +201,11 @@ def policy_session(qapp, tmp_path):
             # A partial() is a real, bound callable; PyQt rejects the result
             # of an unbound ``MagicMock.emit`` lookup (which is None) as a
             # slot. The timer fires once the server's local event loop runs.
+            output, result = console.execution_results.get(
+                code, (f'ran: {code}', {}))
             QTimer.singleShot(
                 0, functools.partial(console.execution_complete.emit,
-                                     f'ran: {code}', {}))
+                                     output, result))
 
         console.execute_code.side_effect = execute_code
         app = _FakeApp(console)
@@ -582,6 +589,140 @@ def test_editor_tools_ignore_the_policy(policy_session, tmp_path):
     text = _text(session.call_tool('open_file', {'path': path}))
     assert text == f'Opened {path}'
     assert _state(session)['active_file'] == path
+
+
+# ----------------------------------------------------------------------
+# Figures: the rich output of execute_python
+# ----------------------------------------------------------------------
+_PNG = ('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk'
+        'YPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==')  # a 1x1 pixel PNG
+_SVG = '<svg xmlns="http://www.w3.org/2000/svg"/>'
+
+
+def _figure_result(*data_dicts):
+    """What the console reports for code that drew figures: the parts of the
+    console's ``execution_complete`` result, as JupyterConsoleTab builds
+    them, for a stream message followed by one ``display_data`` per figure.
+    """
+    parts = [{'msg_type': 'stream', 'name': 'stdout', 'text': 'a figure'}]
+    for data in data_dicts:
+        parts.append({'msg_type': 'display_data', 'data': data,
+                      'metadata': {}})
+    return {'parts': parts, 'msg_id': 'fake-msg-id'}
+
+
+def _images(result):
+    """The (mimeType, data) of the image blocks of a tool result."""
+    return [(block.mime_type, block.data) for block in result.content
+            if getattr(block, 'type', None) == 'image']
+
+
+def test_execute_python_returns_figures_as_images(policy_session, monkeypatch):
+    """A figure drawn with the inline backend reaches the agent as an image
+    block, after the text; a figure that comes in several mimetypes is
+    sent once, as PNG.
+    """
+    session, console = policy_session('allow')
+    monkeypatch.setattr(mcp_sigmund_analyst, 'time', _NoSleep)
+    console.execution_results['plot'] = (
+        'a figure\n<Figure size 640x480 with 1 Axes>',
+        _figure_result({'text/plain': '<Figure size 640x480 with 1 Axes>',
+                        'image/png': _PNG, 'image/svg+xml': _SVG},
+                       {'image/png': _PNG * 2}))
+    result = session.call_tool('execute_python', {'code': 'plot'})
+    console.execute_code.assert_called_once_with('plot')
+    text = _text(result)
+    assert '<output>\na figure\n<Figure size 640x480 with 1 Axes>\n</output>' in text
+    # The text comes first, then one image per figure; PNG wins over SVG
+    assert [b.type for b in result.content] == ['text', 'image', 'image']
+    assert _images(result) == [('image/png', _PNG), ('image/png', _PNG * 2)]
+
+
+def test_execute_python_without_figures_returns_text_only(policy_session, monkeypatch):
+    """Code that draws nothing gives a single text block, as before."""
+    session, _ = policy_session('allow')
+    monkeypatch.setattr(mcp_sigmund_analyst, 'time', _NoSleep)
+    result = session.call_tool('execute_python', {'code': 'print(1)'})
+    assert [b.type for b in result.content] == ['text']
+    assert '<output>\nran: print(1)\n</output>' in _text(result)
+
+
+def test_execute_python_svg_only_figure(policy_session, monkeypatch):
+    """A figure that only comes as SVG is returned as SVG."""
+    session, console = policy_session('allow')
+    monkeypatch.setattr(mcp_sigmund_analyst, 'time', _NoSleep)
+    console.execution_results['plot'] = (
+        '', _figure_result({'image/svg+xml': _SVG}))
+    assert _images(session.call_tool('execute_python', {'code': 'plot'})) == \
+        [('image/svg+xml', _SVG)]
+
+
+def test_execute_python_figure_limits(policy_session, monkeypatch):
+    """Figures beyond MAX_IMAGES, or above the size limit, are replaced by a
+    note rather than sent.
+    """
+    session, console = policy_session('allow')
+    monkeypatch.setattr(mcp_sigmund_analyst, 'time', _NoSleep)
+    too_big = 'A' * (mcp_sigmund_analyst.MAX_IMAGE_BASE64_CHARS + 1)
+    data = [{'image/png': too_big}] + \
+        [{'image/png': _PNG}] * mcp_sigmund_analyst.MAX_IMAGES + \
+        [{'image/png': _PNG}] * 2  # two beyond the limit
+    console.execution_results['plot'] = ('', _figure_result(*data))
+    result = session.call_tool('execute_python', {'code': 'plot'})
+    texts = [block.text for block in result.content if block.type == 'text']
+    assert len(_images(result)) == mcp_sigmund_analyst.MAX_IMAGES
+    assert texts[1] == '[Figure 1 is not shown: it is too large to return]'
+    # Figure 1 was skipped, so figures 2 .. MAX_IMAGES+1 were sent; the next
+    # one is the first beyond the limit, with one more after it
+    assert texts[-1] == (
+        f'[Figure {mcp_sigmund_analyst.MAX_IMAGES + 2} and 1 more are not '
+        f'shown: at most {mcp_sigmund_analyst.MAX_IMAGES} figures are returned '
+        'per call]')
+
+
+def test_execute_python_single_figure_beyond_the_limit(policy_session, monkeypatch):
+    """Exactly one figure beyond the limit gets a note about that one figure
+    only (no 'and 0 more').
+    """
+    session, console = policy_session('allow')
+    monkeypatch.setattr(mcp_sigmund_analyst, 'time', _NoSleep)
+    data = [{'image/png': _PNG}] * (mcp_sigmund_analyst.MAX_IMAGES + 1)
+    console.execution_results['plot'] = ('', _figure_result(*data))
+    texts = [block.text for block in
+             session.call_tool('execute_python', {'code': 'plot'}).content
+             if block.type == 'text']
+    assert texts[-1] == (
+        f'[Figure {mcp_sigmund_analyst.MAX_IMAGES + 1} is not shown: at most '
+        f'{mcp_sigmund_analyst.MAX_IMAGES} figures are returned per call]')
+
+
+def test_execute_python_refusal_is_a_text_block(policy_session):
+    """A refused command is a text-only result, not an error."""
+    session, console = policy_session('disabled')
+    result = session.call_tool('execute_python', {'code': 'print(1)'})
+    assert [b.type for b in result.content] == ['text']
+    assert _text(result) == mcp_sigmund_analyst.EXECUTION_REFUSED
+    console.execute_code.assert_not_called()
+
+
+def test_python_result_picks_images_in_order_of_preference():
+    """The pure helper behind the tool: one image per part, in the order of
+    IMAGE_MIME_TYPES, and nothing for parts without image data.
+    """
+    result = {'parts': [
+        {'msg_type': 'stream', 'text': 'hello'},
+        {'data': {'text/plain': 'x', 'image/jpeg': 'J'}},
+        {'data': {'image/svg+xml': 'S'}},
+        {'data': {'image/png': 'P'}},
+    ]}
+    assert mcp_sigmund_analyst._python_result('1', 'hello', result)['images'] == [
+        {'mime_type': 'image/jpeg', 'data': 'J'},
+        {'mime_type': 'image/svg+xml', 'data': 'S'},
+        {'mime_type': 'image/png', 'data': 'P'},
+    ]
+    # A console without rich output (no parts, or no result at all)
+    assert mcp_sigmund_analyst._python_result('1', 'hello', {})['images'] == []
+    assert mcp_sigmund_analyst._python_result('1', 'hello')['images'] == []
 
 
 # ----------------------------------------------------------------------

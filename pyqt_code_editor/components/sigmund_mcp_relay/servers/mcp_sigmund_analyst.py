@@ -62,7 +62,7 @@ import threading
 import time
 
 from mcp.server import MCPServer
-from mcp.types import ToolAnnotations
+from mcp.types import ContentBlock, ImageContent, TextContent, ToolAnnotations
 from qtpy.QtCore import QEventLoop, QObject, Qt, QThread, QTimer, Signal
 from qtpy.QtGui import QTextCursor
 from qtpy.QtWidgets import QDialog
@@ -91,6 +91,20 @@ EXECUTION_REFUSED = (
     'enabling it (Configure button next to "Execute Code" in the Sigmund '
     'dock); do not retry.'
 )
+
+# Rich output of ``execute_python``. Figures (matplotlib and friends) are
+# produced by the inline backend as PNG data, which the console captures per
+# iopub message (see JupyterConsoleTab._handle_iopub_message). At most
+# ``MAX_IMAGES`` are returned per call, and only if their base64 data is at
+# most ``MAX_IMAGE_BASE64_CHARS`` long: a loop that draws dozens of figures
+# must not flood the agent with megabytes of image blocks.
+MAX_IMAGES = 10
+MAX_IMAGE_BASE64_CHARS = 2_000_000  # ~1.5 MB of image data
+# The image mimetypes that are returned, in order of preference: PNG is what
+# the inline backend produces and what every MCP client can display, SVG is
+# a fallback. Only the first match per figure is sent (the same figure
+# usually comes with several mimetypes at once).
+IMAGE_MIME_TYPES = ('image/png', 'image/jpeg', 'image/svg+xml')
 
 
 def _working_directory():
@@ -156,7 +170,9 @@ Qt's documented thread-safe way to hand work to another thread.
         return box['result']
 
     def execute_python(self, code):
-        """Run Python code in the Jupyter console; blocks until done."""
+        """Run Python code in the Jupyter console; blocks until done. Returns
+        the dict described in ``_python_result``.
+        """
         return self.call(lambda: self._run_python(code))
 
     def confirm(self, code, language):
@@ -222,7 +238,8 @@ Qt's documented thread-safe way to hand work to another thread.
     def _run_python(self, code):
         console = self._jupyter_console
         if console is None:
-            return 'Code execution not supported: no Jupyter console found.'
+            return _python_result(
+                code, 'Code execution not supported: no Jupyter console found.')
         # Confirmation is the execution tool's job (make_mcp._confirm): it
         # already applied the session's policy before handing the code here.
         app = self._app
@@ -235,6 +252,7 @@ Qt's documented thread-safe way to hand work to another thread.
 
         def on_execution_complete(output, result):
             holder['output'] = output
+            holder['result'] = result
             if loop.isRunning():
                 loop.quit()
 
@@ -246,16 +264,9 @@ Qt's documented thread-safe way to hand work to another thread.
         finally:
             console.execution_complete.disconnect(on_execution_complete)
         if 'output' not in holder:
-            return 'Code execution timed out or failed to return a result.'
-        return f'''The following code was executed and generated the output shown below:
-<executed_code>
-{code}
-</executed_code>
-
-<output>
-{holder["output"]}
-</output>
-'''
+            return _python_result(
+                code, 'Code execution timed out or failed to return a result.')
+        return _python_result(code, holder['output'], holder.get('result'))
 
     def _list_python_kernels(self):
         console = self._jupyter_console
@@ -306,6 +317,78 @@ Qt's documented thread-safe way to hand work to another thread.
         app = self._app
         if hasattr(app, '_toggle_dock_widget'):
             app._toggle_dock_widget(self._jupyter_console, show=True)
+
+
+# ----------------------------------------------------------------------
+# The result of execute_python: the console's output, plus the figures
+# it drew, as MCP content blocks.
+# ----------------------------------------------------------------------
+def _python_result(code, output, result=None):
+    """The result of ``execute_python`` for code that produced ``output``:
+    a dict with
+
+    - text: the message to the agent, wrapping the output (see the format
+      below), and
+    - images: a list of ``{'mime_type', 'data'}`` dicts, one per figure in
+      the output, ``data`` being base64.
+
+    ``result`` is the second argument of the console's ``execution_complete``
+    signal, whose ``parts`` hold the raw iopub content dicts (see
+    JupyterConsoleTab._handle_iopub_message); the images are taken from
+    them. Rich output is optional: a console that only reports text passes an
+    empty dict, and no images are returned then.
+    """
+    images = []
+    for part in (result or {}).get('parts', ()):
+        data = part.get('data') or {}
+        for mime_type in IMAGE_MIME_TYPES:
+            if data.get(mime_type):
+                images.append({'mime_type': mime_type, 'data': data[mime_type]})
+                break
+    text = f'''The following code was executed and generated the output shown below:
+<executed_code>
+{code}
+</executed_code>
+
+<output>
+{output}
+</output>
+'''
+    return {'text': text, 'images': images}
+
+
+def _execution_result_blocks(result):
+    """Convert the dict returned by ``_GuiBridge.execute_python`` into the
+    content blocks of the tool result: the text, followed by an image block
+    per figure. Once ``MAX_IMAGES`` figures have been sent, the rest is
+    replaced by a single note; a figure larger than ``MAX_IMAGE_BASE64_CHARS``
+    is replaced by a note as well (and does not count towards ``MAX_IMAGES``),
+    so that the agent knows that it is not seeing everything the user sees.
+    """
+    blocks = [TextContent(type='text', text=result['text'])]
+    images = result['images']
+    sent = 0  # figures sent so far (notes do not count)
+    for number, image in enumerate(images, 1):
+        if sent >= MAX_IMAGES:
+            remaining = len(images) - number + 1
+            if remaining > 1:
+                text = (f'[Figure {number} and {remaining - 1} more are not '
+                         f'shown: at most {MAX_IMAGES} figures are returned '
+                         'per call]')
+            else:
+                text = (f'[Figure {number} is not shown: at most {MAX_IMAGES} '
+                        'figures are returned per call]')
+            blocks.append(TextContent(type='text', text=text))
+            break
+        if len(image['data']) > MAX_IMAGE_BASE64_CHARS:
+            blocks.append(TextContent(
+                type='text',
+                text=f'[Figure {number} is not shown: it is too large to return]'))
+            continue
+        blocks.append(ImageContent(
+            type='image', data=image['data'], mime_type=image['mime_type']))
+        sent += 1
+    return blocks
 
 
 # ----------------------------------------------------------------------
@@ -743,7 +826,9 @@ def make_mcp(editor_panel):
             "Execute Python code in Sigmund Analyst's Jupyter console.\n\n"
             "The code runs in the Jupyter kernel, in the current working "
             "directory (the current project folder), and the console output "
-            "is returned.\n\n"
+            "is returned. Figures drawn by the code with the inline "
+            "matplotlib backend (the default) are returned as images, in "
+            "addition to the text output.\n\n"
             f"Execution policy for this session: {policy_note}")
         execute_shell_description = (
             "Execute a shell command and return its output.\n\n"
@@ -760,13 +845,14 @@ def make_mcp(editor_panel):
                 idempotent_hint=False,
                 open_world_hint=False,
             ))
-        async def execute_python(code: str) -> str:
+        async def execute_python(code: str) -> list[ContentBlock]:
             # The bridge blocks until the GUI thread has finished executing
             # the code, which can take minutes; keep the event loop free.
             refusal = _confirm(code, 'python')
             if refusal:
-                return refusal
-            return await asyncio.to_thread(bridge.execute_python, code)
+                return [TextContent(type='text', text=refusal)]
+            result = await asyncio.to_thread(bridge.execute_python, code)
+            return _execution_result_blocks(result)
 
         @server.tool(
             description=execute_shell_description,
