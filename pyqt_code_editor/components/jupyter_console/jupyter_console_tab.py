@@ -4,12 +4,14 @@ from qtconsole.rich_jupyter_widget import RichJupyterWidget
 from qtconsole.manager import QtKernelManager
 import os
 import logging
+import sys
 import uuid
 import json
 from concurrent.futures import Future
 from ... import settings
 from ...themes import THEMES, OUTER_CONTENT_MARGINS
 from ... import watchdog
+from . import kernel_installer
 logger = logging.getLogger(__name__)
 
 
@@ -19,9 +21,27 @@ class JupyterConsoleTab(QWidget):
     execution_complete = Signal(str, object)  # Signal for output interception
     workspace_updated = Signal(dict)  # Signal for workspace updates
 
-    def __init__(self, kernel_name=None, parent=None):
+    def __init__(self, kernel_name=None, parent=None, *,
+                 kernel_spec_manager=None, python_executable=None,
+                 display_name=None, temporary_spec_dir=None):
+        """Args:
+        kernel_name: the name of the kernelspec to start.
+        kernel_spec_manager: the KernelSpecManager that resolves
+            ``kernel_name``. Defaults to the manager of installed
+            kernelspecs; a console started from a Python executable without
+            a name uses a manager with a temporary kernelspec instead.
+        python_executable: the interpreter that runs the kernel, if known.
+            Defaults to the kernelspec's argv[0]. It is what the
+            environment manager (code completion, code checking) uses.
+        display_name: the name shown in the tab; defaults to
+            ``kernel_name``.
+        temporary_spec_dir: a temporary kernelspec directory that is
+            removed again when the kernel is shut down.
+        """
         super().__init__(parent)
         self.kernel_name = kernel_name or 'python3'
+        self.display_name = display_name or self.kernel_name
+        self.temporary_spec_dir = temporary_spec_dir
         self.layout = QVBoxLayout(self)
         self.layout.setContentsMargins(*OUTER_CONTENT_MARGINS)
 
@@ -41,8 +61,19 @@ class JupyterConsoleTab(QWidget):
         self.layout.addWidget(self.jupyter_widget)
 
         # Set up kernel - using out-of-process kernel
-        self.kernel_manager = QtKernelManager(kernel_name=self.kernel_name)
+        if kernel_spec_manager is not None:
+            self.kernel_manager = QtKernelManager(
+                kernel_name=self.kernel_name,
+                kernel_spec_manager=kernel_spec_manager)
+        else:
+            self.kernel_manager = QtKernelManager(kernel_name=self.kernel_name)
         self.kernel_manager.start_kernel()
+        # The interpreter behind this kernel: given explicitly for a kernel
+        # started from a Python executable, otherwise taken from the
+        # kernelspec's command line.
+        if python_executable is None:
+            python_executable = self._executable_from_kernel_spec()
+        self.python_executable = python_executable
 
         self.kernel_client = self.kernel_manager.client()
         self.kernel_client.start_channels()
@@ -86,6 +117,27 @@ class JupyterConsoleTab(QWidget):
 
         # Connect execution_complete to auto-update workspace
         self.execution_complete.connect(self._on_execution_complete)
+
+    def _executable_from_kernel_spec(self):
+        """The interpreter that the kernelspec launches, i.e. argv[0]. A
+        bare ``python`` or ``python3`` is resolved to the interpreter that
+        runs Sigmund Analyst itself, as jupyter_client does when it starts
+        the kernel.
+        """
+        try:
+            argv = self.kernel_manager.kernel_spec.argv
+        except Exception:  # noqa: BLE001  (no spec: nothing to resolve)
+            logger.warning(
+                'Could not determine the interpreter of kernel %s',
+                self.kernel_name, exc_info=True)
+            return None
+        if not argv:
+            return None
+        executable = argv[0]
+        if executable in ('python', 'python3', 'python%i' % sys.version_info[0],
+                          'python%i.%i' % sys.version_info[:2]):
+            return sys.executable
+        return executable
 
     def _setup_output_interception(self):
         """Set up output interception to capture kernel output"""
@@ -373,6 +425,10 @@ print(json.dumps({result_var}))
         return False
 
     def shutdown_kernel(self):
-        """Shutdown the kernel"""
+        """Shutdown the kernel, and remove the temporary kernelspec of a
+        kernel that was started from a Python executable without a name.
+        """
         self.kernel_client.stop_channels()
         self.kernel_manager.shutdown_kernel()
+        kernel_installer.remove_temporary_kernelspec(self.temporary_spec_dir)
+        self.temporary_spec_dir = None
