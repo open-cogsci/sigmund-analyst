@@ -152,9 +152,11 @@ class JupyterConsole(Dock):
         """
         self.kernel_menu.clear()
 
-        # Get available kernelspecs
+        # Get available kernelspecs, minus those whose environment was removed:
+        # a dangling spec cannot be started, so it is not offered either.
         kernel_spec_manager = HomeAwareKernelSpecManager()
-        self.available_kernels = kernel_spec_manager.get_all_specs()
+        self.available_kernels = kernel_installer.drop_dangling_kernel_specs(
+            kernel_spec_manager.get_all_specs())
         python_kernels = self._python_kernels(self.available_kernels)
         self.fallback_kernel = next(iter(python_kernels), None)
         for spec_name, spec in python_kernels.items():

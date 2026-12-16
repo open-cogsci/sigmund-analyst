@@ -134,8 +134,7 @@ class JupyterConsoleTab(QWidget):
         if not argv:
             return None
         executable = argv[0]
-        if executable in ('python', 'python3', 'python%i' % sys.version_info[0],
-                          'python%i.%i' % sys.version_info[:2]):
+        if executable in kernel_installer.BARE_PYTHON_NAMES:
             return sys.executable
         return executable
 

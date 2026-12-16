@@ -65,6 +65,15 @@ _FIND_MODULE_CODE = (
 )
 
 
+# Interpreter names that jupyter_client replaces with the interpreter of the
+# running process when it starts a kernel (KernelManager.format_kernel_cmd),
+# so a kernelspec that uses one of them always points at an interpreter that
+# exists.
+BARE_PYTHON_NAMES = frozenset(
+    ['python', 'python%i' % sys.version_info[0],
+     'python%i.%i' % sys.version_info[:2]])
+
+
 class KernelSetupError(Exception):
     """An environment could not be prepared for use as a kernel.
 
@@ -365,6 +374,55 @@ def prepare_environment(python_executable, name=None):
         'kernel_spec_manager': manager,
         'temporary_spec_dir': spec_dir_root,
     }
+
+
+# ----------------------------------------------------------------------
+# Dangling kernelspecs
+# ----------------------------------------------------------------------
+def missing_kernel_executable(spec):
+    """The executable that kernelspec ``spec`` launches, if it no longer
+    exists on this system; None when the kernel can still be started.
+
+    ``spec`` is a kernelspec dict, as in ``get_all_specs()[name]['spec']``.
+    A kernelspec for a Python environment names that environment's
+    interpreter; when the environment is removed, the spec is left behind
+    ("dangling") and starting the kernel fails. Specs whose command cannot
+    be judged here are counted as intact: a template that jupyter_client
+    fills in when the kernel starts, or a spec that leaves launching to a
+    provisioner.
+    """
+    argv = (spec or {}).get('argv') or []
+    if not argv or not argv[0] or '{' in argv[0]:
+        return None
+    if (spec.get('metadata') or {}).get('kernel_provisioner'):
+        return None
+    executable = argv[0]
+    if executable in BARE_PYTHON_NAMES:
+        return None
+    if os.sep in executable or (os.altsep and os.altsep in executable):
+        return None if os.path.isfile(executable) else executable
+    # A bare command name: it must be on the search path
+    return None if shutil.which(executable) else executable
+
+
+def drop_dangling_kernel_specs(specs):
+    """``{name: spec}`` as returned by ``KernelSpecManager.get_all_specs()``,
+    without the specs whose kernel no longer exists (see
+    ``missing_kernel_executable``), in the original order. Each dropped spec
+    is logged, together with the folder whose deletion stops the warning.
+    """
+    intact = {}
+    for name, entry in specs.items():
+        missing = missing_kernel_executable(entry['spec'])
+        if missing is None:
+            intact[name] = entry
+        else:
+            logger.warning(
+                'Ignoring kernelspec %r: %r no longer exists, so the kernel '
+                'cannot be started (its environment was probably removed). '
+                'Delete %r to stop this warning.',
+                name, missing, entry.get('resource_dir'))
+    return intact
 
 
 # ----------------------------------------------------------------------

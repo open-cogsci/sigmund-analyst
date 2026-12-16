@@ -10,7 +10,7 @@ import os
 import sys
 
 import pytest
-from qtpy.QtCore import Signal
+from qtpy.QtCore import QEvent, Signal
 from qtpy.QtWidgets import QMessageBox, QWidget
 
 from pyqt_code_editor.components.jupyter_console import (
@@ -60,20 +60,37 @@ class FakeTab(QWidget):
 
 
 @pytest.fixture
-def console(qapp, monkeypatch):
-    FakeTab.instances = []
-    monkeypatch.setattr(jupyter_console, 'JupyterConsoleTab', FakeTab)
+def make_console(qapp, monkeypatch):
+    """Builds a JupyterConsole without its default kernel tab, whose tabs
+    are FakeTabs. A test replaces
+    ``jupyter_console.HomeAwareKernelSpecManager`` before calling it, to
+    control the kernelspecs that the kernel menu is built from.
+    """
+    created = []
+
+    def _make():
+        FakeTab.instances = []
+        monkeypatch.setattr(jupyter_console, 'JupyterConsoleTab', FakeTab)
+        widget = jupyter_console.JupyterConsole(start_default_kernel=False)
+        widget.show()
+        qapp.processEvents()
+        created.append(widget)
+        return widget
+
+    yield _make
+    for widget in created:
+        widget.close()
+        widget.deleteLater()
+    qapp.processEvents()
+    qapp.sendPostedEvents(None, QEvent.DeferredDelete)
+    qapp.processEvents()
+
+
+@pytest.fixture
+def console(make_console):
     # The menu is built from the real kernelspecs; the "Select Python
     # executable" entry must always be the last entry of the menu.
-    widget = jupyter_console.JupyterConsole(start_default_kernel=False)
-    widget.show()
-    qapp.processEvents()
-    yield widget
-    widget.close()
-    widget.deleteLater()
-    qapp.processEvents()
-    qapp.sendPostedEvents(None, 0)  # QEvent.DeferredDelete
-    qapp.processEvents()
+    return make_console()
 
 
 def _menu_texts(widget):
@@ -110,6 +127,44 @@ def test_list_python_kernels_matches_the_menu(console):
     names = console.list_python_kernels()
     assert names == console.kernel_names
     assert 'python3' in names
+
+
+def test_dangling_kernel_specs_are_not_exposed(make_console, monkeypatch,
+                                               caplog):
+    """A kernelspec whose environment was removed is left behind on disk. It
+    is left out of the kernel list, so that it is neither in the menu nor
+    started as a (default) kernel: a kernel that exists takes its place.
+    """
+    specs = {
+        'python3': {'resource_dir': '/r/python3', 'spec': {
+            'display_name': 'Python 3', 'language': 'python',
+            'argv': [sys.executable, '-m', 'ipykernel_launcher', '-f',
+                     '{connection_file}']}},
+        'gone': {'resource_dir': '/r/gone', 'spec': {
+            'display_name': 'Gone Env', 'language': 'python',
+            'argv': ['/no/such/venv/bin/python', '-m', 'ipykernel_launcher',
+                     '-f', '{connection_file}']}},
+    }
+
+    class FakeSpecManager:
+        def get_all_specs(self):
+            return specs
+
+    monkeypatch.setattr(jupyter_console, 'HomeAwareKernelSpecManager',
+                        FakeSpecManager)
+    console = make_console()
+    assert list(console.available_kernels) == ['python3']
+    assert console.kernel_names == ['python3']
+    assert console.list_python_kernels() == ['python3']
+    texts = _menu_texts(console)
+    assert 'Python 3' in texts
+    assert 'Gone Env' not in texts
+    # The warning tells which folder to delete
+    assert 'Ignoring kernelspec' in caplog.text
+    assert "'gone'" in caplog.text and '/r/gone' in caplog.text
+    # A dangling default kernel falls back to one that exists
+    assert console.add_console_tab('gone') is not None
+    assert FakeTab.instances[-1].kernel_name == 'python3'
 
 
 def test_select_entry_has_an_icon_and_a_tooltip(console):

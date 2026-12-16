@@ -310,6 +310,75 @@ def test_resolve_accepts_a_list_of_names():
 
 
 # ----------------------------------------------------------------------
+# Dangling kernelspecs
+# ----------------------------------------------------------------------
+def _spec(argv, language='python', metadata=None):
+    return {'argv': argv, 'language': language, 'display_name': 'env',
+            'metadata': metadata or {}}
+
+
+def test_missing_kernel_executable_for_paths():
+    assert kernel_installer.missing_kernel_executable(
+        _spec([sys.executable, '-m', 'ipykernel_launcher'])) is None
+    assert kernel_installer.missing_kernel_executable(
+        _spec(['/no/such/venv/bin/python'])) == '/no/such/venv/bin/python'
+
+
+def test_missing_kernel_executable_for_bare_names():
+    # Names that jupyter_client replaces by the running interpreter
+    for name in ('python', 'python3', 'python%d.%d' % sys.version_info[:2]):
+        assert kernel_installer.missing_kernel_executable(_spec([name])) is None
+    # Other bare names must be on the search path
+    assert kernel_installer.missing_kernel_executable(_spec(['sh'])) is None
+    assert kernel_installer.missing_kernel_executable(
+        _spec(['no-such-command-xyz'])) == 'no-such-command-xyz'
+
+
+def test_missing_kernel_executable_keeps_what_it_cannot_judge():
+    assert kernel_installer.missing_kernel_executable({}) is None
+    assert kernel_installer.missing_kernel_executable(_spec([])) is None
+    assert kernel_installer.missing_kernel_executable(_spec([''])) is None
+    # A template that jupyter_client fills in when the kernel starts
+    assert kernel_installer.missing_kernel_executable(
+        _spec(['{prefix}/bin/python'])) is None
+    # A spec that leaves launching to a provisioner
+    assert kernel_installer.missing_kernel_executable(
+        _spec(['/no/such/python'],
+              metadata={'kernel_provisioner': {'provisioner_name': 'x'}})) \
+        is None
+
+
+def test_drop_dangling_kernel_specs(caplog):
+    specs = {
+        'ok': {'resource_dir': '/r/ok', 'spec': _spec([sys.executable])},
+        'gone': {'resource_dir': '/r/gone',
+                 'spec': _spec(['/no/such/python'])},
+        'ir': {'resource_dir': '/r/ir', 'spec': _spec(['sh'], language='ir')},
+    }
+    intact = kernel_installer.drop_dangling_kernel_specs(specs)
+    # Kept in order; only the dangling one is gone (whatever its language)
+    assert list(intact) == ['ok', 'ir']
+    # The warning names the folder to delete
+    assert 'Ignoring kernelspec' in caplog.text
+    assert "'gone'" in caplog.text and '/r/gone' in caplog.text
+
+
+def test_drop_dangling_kernel_specs_with_a_real_manager():
+    intact_root, name, intact_manager = \
+        kernel_installer.write_temporary_kernelspec(sys.executable)
+    gone_root, _, gone_manager = \
+        kernel_installer.write_temporary_kernelspec('/no/such/python')
+    try:
+        assert name in kernel_installer.drop_dangling_kernel_specs(
+            intact_manager.get_all_specs())
+        assert name not in kernel_installer.drop_dangling_kernel_specs(
+            gone_manager.get_all_specs())
+    finally:
+        kernel_installer.remove_temporary_kernelspec(intact_root)
+        kernel_installer.remove_temporary_kernelspec(gone_root)
+
+
+# ----------------------------------------------------------------------
 # prepare_environment
 # ----------------------------------------------------------------------
 def test_prepare_environment_remembered(monkeypatch, tmp_path):
