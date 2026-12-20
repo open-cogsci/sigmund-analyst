@@ -379,6 +379,7 @@ class JupyterConsole(Dock):
             display_name=display_name,
             temporary_spec_dir=temporary_spec_dir)
         console_tab.execution_complete.connect(self.handle_execution_complete)
+        console_tab.cell_finished.connect(self.handle_cell_finished)
         console_tab.workspace_updated.connect(self.handle_workspace_updated)
         index = self.tab_widget.addTab(console_tab, console_tab.display_name)
         self.tab_widget.setCurrentIndex(index)
@@ -474,6 +475,11 @@ class JupyterConsole(Dock):
     # -------------------------------------------------------------------------
     # Signals
     # -------------------------------------------------------------------------
+    cell_finished = Signal(str, object)
+
+    def handle_cell_finished(self, msg_id, content):
+        self.cell_finished.emit(msg_id, content)
+
     def handle_execution_complete(self, output, result):
         self.execution_complete.emit(output, result)
 

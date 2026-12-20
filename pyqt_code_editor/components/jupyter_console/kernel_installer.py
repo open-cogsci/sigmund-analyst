@@ -236,11 +236,18 @@ def ensure_ipykernel(python_executable):
 # ----------------------------------------------------------------------
 # Kernelspecs
 # ----------------------------------------------------------------------
-def _kernelspec_dict(python_executable, display_name):
+def _kernelspec_dict(python_executable, display_name, env=None):
     """The kernelspec for ``python_executable``, with the same shape as the
     one that ``python -m ipykernel install`` writes.
+
+    ``env`` is an optional dict of environment variables that the kernel
+    process is started with (the kernelspec's ``env`` field). jupyter_client
+    merges it over a copy of the environment of the launching process, so
+    values given here win over the launcher's. Because the kernelspec is
+    re-read on every (re)start of the kernel, the environment is applied to
+    restarted kernels as well.
     """
-    return {
+    spec = {
         'argv': [
             python_executable,
             '-Xfrozen_modules=off',
@@ -257,6 +264,9 @@ def _kernelspec_dict(python_executable, display_name):
         },
         'kernel_protocol_version': '5.5',
     }
+    if env:
+        spec['env'] = dict(env)
+    return spec
 
 
 def install_user_kernelspec(python_executable, name, display_name=None):
@@ -295,11 +305,14 @@ def install_user_kernelspec(python_executable, name, display_name=None):
     return spec_dir
 
 
-def write_temporary_kernelspec(python_executable, display_name=None):
+def write_temporary_kernelspec(python_executable, display_name=None, env=None):
     """Write a kernelspec for ``python_executable`` into a fresh temporary
     directory, and return ``(spec_dir, kernel_name, manager)`` where
     ``manager`` is a KernelSpecManager that resolves ``kernel_name`` to this
     directory.
+
+    ``env`` is an optional dict of environment variables for the kernel
+    process (see ``_kernelspec_dict``).
 
     The caller removes ``spec_dir`` when the kernel is no longer needed.
     Nothing is written to the user's kernel directory, so the environment is
@@ -311,7 +324,8 @@ def write_temporary_kernelspec(python_executable, display_name=None):
     kernel_name = 'python'
     spec_dir = os.path.join(spec_dir_root, kernel_name)
     os.makedirs(spec_dir)
-    spec = _kernelspec_dict(python_executable, display_name or python_executable)
+    spec = _kernelspec_dict(python_executable, display_name or python_executable,
+                            env=env)
     with open(os.path.join(spec_dir, 'kernel.json'), 'w',
               encoding='utf-8') as fd:
         json.dump(spec, fd, indent=1)
@@ -329,7 +343,7 @@ def remove_temporary_kernelspec(spec_dir_root):
         shutil.rmtree(spec_dir_root, ignore_errors=True)
 
 
-def prepare_environment(python_executable, name=None):
+def prepare_environment(python_executable, name=None, env=None):
     """Prepare the environment of ``python_executable`` for use as a kernel:
     install ipykernel if it is missing, then make a kernelspec available.
 
@@ -337,6 +351,10 @@ def prepare_environment(python_executable, name=None):
     installed in the user's kernel directory. Without one, the kernelspec
     is written to a temporary directory (which the caller removes through
     ``remove_temporary_kernelspec`` when the kernel is shut down).
+
+    ``env`` is an optional dict of environment variables that the kernel
+    process is started with; it is only used for a one-off environment (see
+    ``write_temporary_kernelspec``).
 
     Returns a dict with the information needed to start a console tab:
 
@@ -364,7 +382,7 @@ def prepare_environment(python_executable, name=None):
         }
     display_name = describe_executable(python_executable)
     spec_dir_root, kernel_name, manager = write_temporary_kernelspec(
-        python_executable, display_name=display_name)
+        python_executable, display_name=display_name, env=env)
     return {
         'ok': True,
         'python_executable': python_executable,

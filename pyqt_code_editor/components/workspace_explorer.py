@@ -82,9 +82,16 @@ class WorkspaceModel(QAbstractTableModel):
 class WorkspaceExplorer(Dock):
     """Dock widget for exploring variables in the Jupyter workspace"""
     
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, jupyter_console=None):
+        """Args:
+        jupyter_console: the console whose workspace is shown, either a
+            JupyterConsole dock (its current tab is used) or a
+            JupyterConsoleTab. The Inspect and Delete actions of the
+            context menu need it; without it they are disabled.
+        """
         super().__init__("workspace_explorer", parent)
         self.setObjectName('workspace_explorer')
+        self.jupyter_console = jupyter_console
         # Main widget and layout
         self.main_widget = QWidget(self)
         self.setWidget(self.main_widget)
@@ -151,8 +158,37 @@ class WorkspaceExplorer(Dock):
             
             # Add actions specific to the variable
             inspect_action = QAction(f"Inspect '{var_name}'", self)
+            inspect_action.triggered.connect(lambda: self.inspect(var_name))
             delete_action = QAction(f"Delete '{var_name}'", self)
-            menu.addAction(inspect_action)
-            menu.addAction(delete_action)
+            delete_action.triggered.connect(lambda: self.delete(var_name))
+            for action in (inspect_action, delete_action):
+                action.setEnabled(self.jupyter_console is not None)
+                menu.addAction(action)
             menu.exec_(self.table_view.mapToGlobal(position))
             
+    def _console_tab(self):
+        """The JupyterConsoleTab whose workspace is shown, or None."""
+        console = self.jupyter_console
+        if console is None:
+            return None
+        # A JupyterConsole dock works on its current tab; a tab on itself.
+        get_current_console = getattr(console, 'get_current_console', None)
+        return console if get_current_console is None else get_current_console()
+        
+    def inspect(self, name):
+        """Print the repr of variable `name` in the console."""
+        tab = self._console_tab()
+        if tab is not None:
+            # Looked up through globals() rather than by splicing the name
+            # into the code, so that any name is safe to use.
+            tab.execute_code(f'print(repr(globals()[{name!r}]))')
+        
+    def delete(self, name):
+        """Delete variable `name` from the kernel, then refresh the view."""
+        tab = self._console_tab()
+        if tab is None:
+            return
+        tab.execute_silently(f'del {name}', hide_output=True)
+        # Requests on the shell channel are executed in order, so this
+        # query runs after the deletion.
+        tab.update_workspace()

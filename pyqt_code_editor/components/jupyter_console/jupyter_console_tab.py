@@ -1,10 +1,12 @@
-from qtpy.QtWidgets import QWidget, QVBoxLayout
-from qtpy.QtCore import Signal, QTimer
+from qtpy.QtWidgets import QWidget, QVBoxLayout, QApplication
+from qtpy.QtCore import Signal, QTimer, QEventLoop, QThread
 from qtconsole.rich_jupyter_widget import RichJupyterWidget
 from qtconsole.manager import QtKernelManager
 import os
+import ast
 import logging
 import sys
+import time
 import uuid
 import json
 from concurrent.futures import Future
@@ -13,6 +15,15 @@ from ...themes import THEMES, OUTER_CONTENT_MARGINS
 from ... import watchdog
 from . import kernel_installer
 logger = logging.getLogger(__name__)
+
+# MIME type of the workspace preview table that an OpenSesame experiment
+# publishes on iopub while it runs (libopensesame.heartbeat). The tab turns
+# such messages into workspace_updated signals instead of showing them.
+WORKSPACE_MIME_TYPE = 'application/x-opensesame-workspace'
+
+# How long (s) the tab waits for the kernel's answer to a workspace query
+# before it gives up on it. A query normally takes well under a second.
+WORKSPACE_QUERY_TIMEOUT = 10.0
 
 
 class JupyterConsoleTab(QWidget):
@@ -32,6 +43,14 @@ class JupyterConsoleTab(QWidget):
 
     execution_complete = Signal(str, object)  # Signal for output interception
     workspace_updated = Signal(dict)  # Signal for workspace updates
+    # Emitted when the kernel replies to a cell (msg_id, execute_reply
+    # content). Reliable for any cell started through this tab, including
+    # execute_tracked(); see is_busy() for whether a cell is still running.
+    cell_finished = Signal(str, object)
+    # Emitted (on the GUI thread) when this tab restarted its own kernel
+    # through restart_kernel(), i.e. a restart that qtconsole does not
+    # announce with kernel_restarted.
+    kernel_relinked = Signal()
 
     def __init__(self, kernel_name=None, parent=None, *,
                  kernel_spec_manager=None, python_executable=None,
@@ -63,10 +82,21 @@ class JupyterConsoleTab(QWidget):
         self._internal_messages = set()
         # Set of message IDs where output should be hidden
         self._silent_messages = set()
+        # Message IDs of workspace queries that the kernel did not answer in
+        # time (see _on_workspace_query_timeout). A reply that comes after
+        # all is recognized by this and dropped: it must not show up in the
+        # console as output, nor count as the end of a cell.
+        self._timed_out_messages = set()
+        # Futures of requests that wait for their execute_reply (see
+        # _shell_reply), by msg_id
+        self._pending_replies = {}
         # Flag to prevent recursive workspace updates
         self._updating_workspace = False
         # Dictionary to accumulate outputs per message ID
         self._accumulated_outputs = {}
+        # The execution state of the kernel as last reported on iopub:
+        # 'busy' or 'idle'. See is_busy().
+        self.execution_state = 'idle'
 
         # Create Jupyter console widget
         self.jupyter_widget = RichJupyterWidget()
@@ -93,6 +123,15 @@ class JupyterConsoleTab(QWidget):
         # Connect the console to the kernel
         self.jupyter_widget.kernel_manager = self.kernel_manager
         self.jupyter_widget.kernel_client = self.kernel_client
+        # Emitted by qtconsole when the kernel died and was restarted in
+        # this tab (also for a manual restart). The tab then drops the
+        # bookkeeping of the old kernel and queries the new one.
+        self.kernel_manager.kernel_restarted.connect(self._on_kernel_restarted)
+        self.kernel_relinked.connect(self._on_kernel_relinked)
+        # Emitted by qtconsole when the execute_reply of a cell that this
+        # widget registered arrives (also for cells started with
+        # execute_tracked). Carries the execute_reply message.
+        self.jupyter_widget.executed.connect(self._on_widget_executed)
 
         # Set up output capture
         self._setup_output_interception()
@@ -130,6 +169,26 @@ class JupyterConsoleTab(QWidget):
         # Connect execution_complete to auto-update workspace
         self.execution_complete.connect(self._on_execution_complete)
 
+    def _on_kernel_restarted(self):
+        """The kernel died and a fresh one was started in this tab. The old
+        kernel never answers the requests that were sent to it, so their
+        bookkeeping is dropped here; otherwise a workspace query that was in
+        flight when the kernel died would keep ``_updating_workspace`` set
+        forever, and the workspace explorer would never be updated again.
+        The new kernel starts out empty and idle, and is asked for its
+        workspace right away, so that the workspace explorer is linked to
+        the new kernel immediately.
+        """
+        for msg_id in set(self._pending_messages) | set(self._accumulated_outputs):
+            self._cleanup_message_ids(msg_id)
+        self._pending_replies.clear()
+        self._timed_out_messages.clear()
+        self.execution_state = 'idle'
+        self._updating_workspace = False
+        logger.info('Kernel %s was restarted; relinking the workspace',
+                    self.kernel_name)
+        self.update_workspace()
+
     def _executable_from_kernel_spec(self):
         """The interpreter that the kernelspec launches, i.e. argv[0]. A
         bare ``python`` or ``python3`` is resolved to the interpreter that
@@ -160,6 +219,9 @@ class JupyterConsoleTab(QWidget):
         # Connect our handler first
         self.jupyter_widget.kernel_client.iopub_channel.message_received.connect(
             self._handle_iopub_message)
+        # Requests that are answered on the shell channel (user_expressions)
+        self.jupyter_widget.kernel_client.shell_channel.message_received.connect(
+            self._handle_shell_reply)
 
     def _handle_iopub_message(self, msg):
         """Handle messages from the kernel's IOPub channel"""
@@ -167,6 +229,35 @@ class JupyterConsoleTab(QWidget):
         content = msg.get('content', {})
         parent_header = msg.get('parent_header', {})
         msg_id = parent_header.get('msg_id')
+
+        # Track the kernel's execution state, for is_busy(). Also for a
+        # request that was given up on: its final 'idle' is what makes the
+        # kernel idle again.
+        if msg_type == 'status':
+            if content.get('execution_state') in ('busy', 'idle'):
+                self.execution_state = content['execution_state']
+        elif msg_type == 'execute_input':
+            self.execution_state = 'busy'
+
+        # A late reply to a workspace query that was given up on (see
+        # _on_workspace_query_timeout): drop it, until the kernel reports
+        # that this request is done. It must not show up in the console as
+        # output, nor count as the end of a cell.
+        if msg_id in self._timed_out_messages:
+            if msg_type == 'status' and content.get('execution_state') == 'idle':
+                self._timed_out_messages.discard(msg_id)
+                self._accumulated_outputs.pop(msg_id, None)
+            return
+
+        # A workspace preview table published by an OpenSesame experiment (see
+        # libopensesame.heartbeat) is passed on as a workspace_updated signal
+        # and not shown: the widget has no renderer for it, and it must not
+        # end up in the output of the running cell either.
+        if msg_type == 'display_data' and \
+                WORKSPACE_MIME_TYPE in content.get('data', {}):
+            self._handle_workspace_message(
+                content['data'][WORKSPACE_MIME_TYPE])
+            return
 
         # Check if this is a silent execution (output should be hidden)
         is_silent = msg_id in self._silent_messages
@@ -261,9 +352,35 @@ class JupyterConsoleTab(QWidget):
                                              'stream', 'error'):
             self._original_iopub_handler(msg)
 
+    def _handle_workspace_message(self, payload):
+        """Turn a workspace preview table published by the kernel into a
+        workspace_updated signal. ``payload`` is the JSON string of
+        libopensesame.Experiment.publish_workspace(); its ``table`` has the
+        same shape as the result of get_workspace_async():
+        ``{name: {'type': ..., 'preview': ...}}``.
+        """
+        try:
+            table = json.loads(payload).get('table', {})
+        except (TypeError, ValueError, AttributeError):
+            logger.warning('Ignoring malformed workspace message',
+                           exc_info=True)
+            return
+        if isinstance(table, dict):
+            self.workspace_updated.emit(table)
+
+    def _on_widget_executed(self, msg):
+        """The kernel has replied to a cell that was started through this
+        widget (or with execute_tracked). Emitted for every cell; a caller
+        that waits for one particular cell matches `cell_finished` against
+        the msg_id that execute_tracked() returned.
+        """
+        msg_id = msg.get('parent_header', {}).get('msg_id')
+        self.cell_finished.emit(msg_id, msg.get('content', {}))
+
     def _cleanup_message_ids(self, msg_id):
         """Clean up message IDs from tracking sets"""
         self._pending_messages.pop(msg_id, None)
+        self._pending_replies.pop(msg_id, None)
         self._internal_messages.discard(msg_id)
         self._silent_messages.discard(msg_id)
         self._accumulated_outputs.pop(msg_id, None)
@@ -277,16 +394,55 @@ class JupyterConsoleTab(QWidget):
         QTimer.singleShot(100, self.update_workspace)
 
     def update_workspace(self):
-        """Trigger a workspace update and emit the signal when complete"""
+        """Trigger a workspace update and emit the signal when complete.
+        The update is skipped while one is already in progress, and while
+        there is no kernel to ask (it is being killed or restarted: the tab
+        relinks by itself once the new kernel is up, see
+        _on_kernel_restarted).
+        """
         if self._updating_workspace:
             logger.debug("Workspace update already in progress, skipping")
             return
-        self._updating_workspace = True        
+        if not self.kernel_manager.has_kernel or self.kernel_manager.shutting_down:
+            return
+        self._updating_workspace = True
         future = self.get_workspace_async()
+        # The kernel may die or be restarted before it answers (a cell that
+        # crashes the kernel does). The reply then never comes, and the
+        # workspace explorer would never be updated again. The restart
+        # itself drops the query (see _on_kernel_restarted); the timeout
+        # covers a kernel that is alive but does not answer.
+        QTimer.singleShot(int(WORKSPACE_QUERY_TIMEOUT * 1000),
+                          lambda: self._on_workspace_query_timeout(future))
         future.add_done_callback(self._on_workspace_update_complete)
 
+    def _on_workspace_query_timeout(self, future):
+        """The kernel did not answer a workspace query in time: give up on
+        it, so that the next update is not blocked forever. Only when the
+        kernel is still there, but silent: during a restart the query is
+        dropped by _on_kernel_restarted, and the relink starts a new one.
+        """
+        if future.done() or not self._updating_workspace:
+            return
+        if not self.kernel_manager.has_kernel:
+            return
+        logger.warning('Kernel %s did not answer the workspace query within '
+                       '%s s', self.kernel_name, WORKSPACE_QUERY_TIMEOUT)
+        for msg_id, pending in list(self._pending_messages.items()):
+            if pending is future:
+                # Its reply may still come: when it does, it is dropped (see
+                # _handle_iopub_message).
+                self._timed_out_messages.add(msg_id)
+                self._cleanup_message_ids(msg_id)
+        # Give up on the query. The explorer keeps what it has: an empty
+        # table would suggest an empty workspace, which is not what happened.
+        self._updating_workspace = False
+
     def _on_workspace_update_complete(self, future):
-        """Handle completion of workspace update"""
+        """Handle completion of workspace update. The explorer keeps its
+        current contents when the kernel did not answer: an empty table
+        would suggest an empty workspace, which is not what happened.
+        """
         try:
             workspace_data = future.result()
             logger.info("Workspace updated")
@@ -296,15 +452,34 @@ class JupyterConsoleTab(QWidget):
             self.workspace_updated.emit(workspace_data)
         except Exception as e:
             logger.error(f"Error updating workspace: {e}")
-            # Emit empty workspace on error
             self.workspace_updated.emit({})
         finally:
             self._updating_workspace = False
 
 
     def execute_code(self, code):
-        """Execute a code snippet in this kernel"""
+        """Execute a code snippet in this kernel. Returns the msg_id of the
+        execution, or None if the code could not be sent.
+        """
         return self.jupyter_widget.execute(code)
+
+    def execute_tracked(self, code):
+        """Execute a code snippet in this kernel, like execute_code(), and
+        also track it: the cell is echoed in the console, its output is
+        shown, and the tab knows its msg_id, so that a caller can wait for
+        this particular cell to finish (execution_complete carries the
+        msg_id) and can interrupt or time out on it. Returns the msg_id, or
+        None if the code could not be sent.
+        """
+        msg_id = self.kernel_client.execute(code, store_history=True)
+        if not msg_id:
+            return None
+        # Register the request with the widget, as its own _execute() does,
+        # so that its output is shown and `executed` is emitted on completion.
+        self.jupyter_widget._request_info['execute'][msg_id] = \
+            self.jupyter_widget._ExecutionRequest(msg_id, 'user', False)
+        self.jupyter_widget.executing.emit(code)
+        return msg_id
 
     def execute_silently(self, code, internal=False, hide_output=True):
         """
@@ -324,13 +499,106 @@ class JupyterConsoleTab(QWidget):
                 self._silent_messages.add(msg_id)
         return msg_id
 
-    def execute_and_return_result(self, code, timeout=5.0):
-        """Execute code silently and return the captured output synchronously"""
-        future = self.execute_and_get_future(code)
+    def query_json(self, expr, timeout=5.0):
+        """Evaluate `expr` in the kernel silently and return the JSON-decoded
+        result, or None.
+
+        The result travels as a `user_expression` in the execute_reply on the
+        shell channel, so it does not depend on the kernel's stdout, on the
+        iopub channel being drained, or on the tab's output bookkeeping. The
+        kernel serializes the value itself (as JSON), so None, strings,
+        lists and dicts all survive the trip. Returns None if the kernel did
+        not answer in time, or if the expression could not be evaluated.
+        """
+        # The executed code only makes json available; the expression itself
+        # is evaluated once, as a user_expression in the reply.
+        reply = self._shell_reply(
+            'import json', user_expressions={'result': f'json.dumps({expr})'},
+            timeout=timeout)
+        if reply is None:
+            return None
+        expression = (reply.get('user_expressions') or {}).get('result')
+        if not isinstance(expression, dict) or expression.get('status') != 'ok':
+            logger.warning('Kernel could not evaluate %r: %s', expr, expression)
+            return None
         try:
-            return future.result(timeout=timeout)
-        except Exception as e:
-            logger.error(f"Failed to get result: {e}")
+            # The text/plain form of a string is its repr, so the JSON text
+            # arrives quoted: '"hello"'. literal_eval (not eval) unwraps
+            # it; anything else is already the JSON text itself.
+            text = expression['data']['text/plain']
+            try:
+                return json.loads(text)
+            except ValueError:
+                return json.loads(ast.literal_eval(text))
+        except (KeyError, TypeError, ValueError, SyntaxError):
+            logger.warning('Kernel returned an unreadable value for %r: %s',
+                           expr, expression)
+            return None
+
+    def _shell_reply(self, code, user_expressions=None, timeout=5.0):
+        """Executes `code` silently and waits for its execute_reply on the
+        shell channel. Returns the reply's content dict, or None.
+
+        The reply is delivered through a Qt signal, so on the GUI thread the
+        event loop is processed while waiting (see _wait_for_future).
+        """
+        msg_id = self.kernel_client.execute(
+            code, silent=True, store_history=False,
+            user_expressions=user_expressions)
+        if not msg_id:
+            return None
+        future = Future()
+        self._pending_replies[msg_id] = future
+        result = self._wait_for_future(future, timeout)
+        self._pending_replies.pop(msg_id, None)
+        return result
+
+    def _handle_shell_reply(self, msg):
+        """Resolves the future of a request that waits for its reply (see
+        _shell_reply). Connected to the shell channel in
+        _setup_output_interception.
+        """
+        msg_id = msg.get('parent_header', {}).get('msg_id')
+        future = self._pending_replies.get(msg_id)
+        if future is not None and not future.done():
+            future.set_result(msg.get('content', {}))
+
+    def execute_and_return_result(self, code, timeout=5.0):
+        """Execute code silently and return the captured output synchronously.
+
+        The result arrives through a Qt signal, so when this is called on the
+        GUI thread the event loop is processed while waiting (otherwise the
+        call could never return). From any other thread it simply blocks.
+        """
+        future = self.execute_and_get_future(code)
+        return self._wait_for_future(future, timeout)
+
+    @staticmethod
+    def _wait_for_future(future, timeout):
+        """Waits for a future that is resolved on the Qt event loop.
+
+        Returns the result, or None if the kernel did not answer in time or
+        answered with an error.
+        """
+        app = QApplication.instance()
+        deadline = time.monotonic() + timeout
+        while not future.done():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.error('Failed to get result: the kernel did not answer '
+                             'within %s s', timeout)
+                return None
+            if app is not None and QThread.currentThread() == app.thread():
+                # On the GUI thread: the reply is delivered through a signal
+                # that needs the event loop, so give it a chance to run.
+                app.processEvents(QEventLoop.AllEvents, 50)
+                time.sleep(0.005)
+            else:
+                time.sleep(0.01)
+        try:
+            return future.result(timeout=0)
+        except Exception as e:  # noqa: BLE001  (reported to the caller)
+            logger.error('Failed to get result: %s', e)
             return None
 
     def execute_and_get_future(self, code):
@@ -384,7 +652,7 @@ for __var_name, __var_value in list(globals().items()):
             # For simple types, just use repr with limits
             __preview = repr(__var_value)
             if len(__preview) > 50:
-                preview = preview[:47] + '...'
+                __preview = __preview[:47] + '...'
         else:
             # For other types, just show the type
             __preview = f"{{__var_type}} object"
@@ -422,6 +690,14 @@ print(json.dumps({result_var}))
             return True
         return False    
 
+    def is_busy(self):
+        """Whether the kernel is executing a cell, as far as the tab knows:
+        True once a 'busy' status (or an execute_input) was received on iopub
+        and no 'idle' status after that. The state is only updated by
+        messages, so a kernel that died without a final status stays 'busy'.
+        """
+        return self.execution_state == 'busy'
+
     def interrupt_kernel(self):
         """Send interrupt (SIGINT) to the kernel"""
         if self.kernel_manager.has_kernel:
@@ -438,11 +714,46 @@ print(json.dumps({result_var}))
             return True
         return False
 
+    def force_restart_kernel(self, now=True):
+        """Restart the kernel in place right away, without asking the user,
+        and relink the workspace explorer to the new kernel once it is up.
+        Unlike a kernel that the autorestarter brings back, this restart is
+        not announced by qtconsole's kernel_restarted signal, so the tab
+        announces it itself (kernel_relinked).
+
+        Args:
+            now: passed on to the kernel manager: True kills the kernel at
+                once, False gives it a moment to shut down cleanly.
+
+        Returns True if the kernel is being restarted, False if there is no
+        kernel to restart. Blocks until the new kernel has been started,
+        which takes a few seconds: call it off the GUI thread (as
+        OpenSesame does when an experiment is stopped forcibly).
+        """
+        if not self.kernel_manager.has_kernel:
+            return False
+        logger.info('Restarting kernel %s in place', self.kernel_name)
+        self.kernel_manager.restart_kernel(now=now)
+        # A Qt signal, so that the relink runs on the GUI thread also when
+        # this is called from a worker thread.
+        self.kernel_relinked.emit()
+        return True
+
+    def _on_kernel_relinked(self):
+        """A restart started by force_restart_kernel() has brought a new
+        kernel up: relink, as after a kernel that the autorestarter brought
+        back (see _on_kernel_restarted)."""
+        self._on_kernel_restarted()
+
     def shutdown_kernel(self):
         """Shutdown the kernel, and remove the temporary kernelspec of a
         kernel that was started from a Python executable without a name.
         """
         self.kernel_client.stop_channels()
-        self.kernel_manager.shutdown_kernel()
+        try:
+            self.kernel_manager.shutdown_kernel()
+        except Exception:  # noqa: BLE001  (the kernel may have died already)
+            logger.warning('Could not shut down kernel %s', self.kernel_name,
+                           exc_info=True)
         kernel_installer.remove_temporary_kernelspec(self.temporary_spec_dir)
         self.temporary_spec_dir = None

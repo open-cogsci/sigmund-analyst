@@ -33,6 +33,7 @@ class FakeTab(QWidget):
     # be connected.)
     execution_complete = Signal(str, object)
     workspace_updated = Signal(dict)
+    cell_finished = Signal(str, object)
 
     def __init__(self, kernel_name=None, parent=None, *,
                  kernel_spec_manager=None, python_executable=None,
