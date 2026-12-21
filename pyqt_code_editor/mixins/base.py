@@ -161,15 +161,15 @@ class Base:
         self.modified = modified
         self.modification_changed.emit(self, modified)
         
-    def jump_to_line(self, line_number: int = 0):
+    def jump_to_line(self, line_number: int = 1):
         """
-        Jump to a specific line (0-based) in the QPlainTextEdit,
+        Jump to a specific line (1-based) in the QPlainTextEdit,
         centre it in the viewport and select the whole line.
         """
         # Sanity-check the requested line number
-        if line_number < 0:
-            line_number = 0
-        max_line = self.document().blockCount() - 1
+        if line_number < 1:
+            line_number = 1
+        max_line = self.document().blockCount()
         line_number = min(line_number, max_line)
 
         cursor = QTextCursor(self.document())
@@ -177,9 +177,9 @@ class Base:
         # Move to the start of the requested line. From position Start (which
         # is the start of line 0), move down line_number blocks.
         cursor.movePosition(QTextCursor.Start)
-        if line_number > 0:
+        if line_number > 1:
             cursor.movePosition(QTextCursor.NextBlock, QTextCursor.MoveAnchor,
-                                line_number)
+                                line_number - 1)
 
         # Select the whole line for visibility
         cursor.select(QTextCursor.LineUnderCursor)
