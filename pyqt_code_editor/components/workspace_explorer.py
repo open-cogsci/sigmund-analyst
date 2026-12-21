@@ -59,17 +59,7 @@ class WorkspaceModel(QAbstractTableModel):
             # Make variable names bold
             if index.column() == 0:
                 font.setBold(True)
-            return font
-            
-        elif role == Qt.BackgroundRole:
-            # Color coding based on variable type
-            type_name = var_data['type']
-            if 'int' in type_name or 'float' in type_name:
-                return QBrush(QColor(240, 248, 255))  # Light blue for numbers
-            elif 'str' in type_name:
-                return QBrush(QColor(255, 248, 240))  # Light orange for strings
-            elif 'list' in type_name or 'tuple' in type_name:
-                return QBrush(QColor(240, 255, 240))  # Light green for sequences
+            return font        
             
         return None
     
