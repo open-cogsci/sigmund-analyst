@@ -500,7 +500,7 @@ def _open_file(editor_panel, path, line=None):
     # EditorPanel.open_file switches to an existing tab if the file is
     # already open, and otherwise opens it in the active tab widget. It
     # takes a 0-based line number.
-    editor_panel.open_file(path, line_number=None if line is None else line - 1)
+    editor_panel.open_file(path, line_number=line)
     editor = editor_panel.active_editor()
     if editor is None or editor.code_editor_file_path != path:
         raise RuntimeError(f'Failed to open file: {path}')
