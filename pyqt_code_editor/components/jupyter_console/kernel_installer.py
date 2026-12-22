@@ -320,8 +320,10 @@ def write_temporary_kernelspec(python_executable, display_name=None, env=None):
     """
     spec_dir_root = tempfile.mkdtemp(prefix='sigmund-kernelspec-')
     # A kernelspec directory holds a kernel.json and is named after the
-    # kernel; the kernel name is fixed because it is private to this manager.
-    kernel_name = 'python'
+    # kernel. Do not use 'python' here: KernelManager treats that as an alias
+    # for its native 'python3' kernel and resolves the installed spec instead
+    # of this private one, silently dropping our interpreter and environment.
+    kernel_name = 'sigmund-one-off'
     spec_dir = os.path.join(spec_dir_root, kernel_name)
     os.makedirs(spec_dir)
     spec = _kernelspec_dict(python_executable, display_name or python_executable,

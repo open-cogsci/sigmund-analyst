@@ -255,7 +255,7 @@ _ACTIVE_KERNEL_INFO = {
 
 _PREPARED_ONE_OFF = {
     'ok': True, 'python_executable': '/venv/bin/python', 'name': None,
-    'kernel_name': 'python', 'display_name': 'venv',
+    'kernel_name': 'sigmund-one-off', 'display_name': 'venv',
     'kernel_spec_manager': object(), 'temporary_spec_dir': '/tmp/spec',
 }
 
@@ -937,6 +937,7 @@ def test_kernel_start_asks_for_confirmation(policy_session, monkeypatch, target)
     session.call_tool('start_python_kernel', {'name_or_python_executable': target})
     assert len(asked) == 1
     assert target in asked[0][0]
+    # The second confirmation argument is the language, not the kernel name.
     assert asked[0][1] == 'python'
 
 

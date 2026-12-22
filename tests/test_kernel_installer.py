@@ -400,16 +400,27 @@ def test_prepare_environment_remembered(monkeypatch, tmp_path):
 def test_prepare_environment_one_off(monkeypatch):
     monkeypatch.setattr(kernel_installer, 'ensure_ipykernel',
                         lambda exe: None)
-    result = kernel_installer.prepare_environment('/x/myenv/bin/python')
+    result = kernel_installer.prepare_environment(
+        '/x/myenv/bin/python', env={'PYTHONPATH': '/src/OpenSesame'})
     try:
         # Nothing is registered in the user's kernel directory ...
         assert result['name'] is None
         assert result['kernel_spec_manager'] is not None
         assert os.path.isdir(result['temporary_spec_dir'])
-        # ... but the kernel can be started through the temporary spec
-        spec = result['kernel_spec_manager'].get_kernel_spec(
-            result['kernel_name'])
+        # ... but the kernel can be started through the temporary spec. Use a
+        # real KernelManager here: merely resolving the spec through the
+        # manager misses jupyter-client's special handling of the name
+        # 'python', which redirects it to the installed 'python3' spec.
+        from qtconsole.manager import QtKernelManager
+        manager = QtKernelManager(
+            kernel_name=result['kernel_name'],
+            kernel_spec_manager=result['kernel_spec_manager'])
+        assert manager.kernel_name == result['kernel_name']
+        spec = manager.kernel_spec
+        assert spec.resource_dir == os.path.join(
+            result['temporary_spec_dir'], result['kernel_name'])
         assert spec.argv[0] == '/x/myenv/bin/python'
+        assert spec.env == {'PYTHONPATH': '/src/OpenSesame'}
         assert result['display_name'] == 'myenv'
     finally:
         kernel_installer.remove_temporary_kernelspec(

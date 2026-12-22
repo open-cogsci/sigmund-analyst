@@ -376,7 +376,7 @@ def test_add_prepared_kernel_does_not_refresh_for_a_one_off(console,
                         lambda: refreshed.append(True))
     console.add_prepared_kernel({
         'ok': True, 'python_executable': '/venv/bin/python', 'name': None,
-        'kernel_name': 'python', 'display_name': 'myenv',
+        'kernel_name': 'sigmund-one-off', 'display_name': 'myenv',
         'kernel_spec_manager': object(), 'temporary_spec_dir': None})
     assert refreshed == []
 
