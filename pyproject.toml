@@ -17,7 +17,6 @@ dependencies = [
     "jedi",
     "httpx<0.29.0",
     "mistralai",
-    "opensesame-extension-sigmund>=0.3.0",
     "packaging",
     "pathspec",
     "pip",

@@ -127,18 +127,10 @@ class Settings(QObject):
         "Updater"
     )
     
-    # Sigmund provider
-    sigmund_review_actions = SettingProperty(True, "Sigmund")
-    sigmund_link_to_workspace = SettingProperty(True, "Sigmund")
-    sigmund_max_context = SettingProperty(2000, "Sigmund")
-    sigmund_fim_endpoint = SettingProperty('http://localhost:5000/code_completion/fim', "Sigmund")
-    sigmund_token = SettingProperty(None, "Sigmund")
-    sigmund_timeout = SettingProperty(1, "Sigmund")  # seconds
-    
     # Sigmund MCP relay
     sigmund_mcp_relay_url = SettingProperty('https://chat.sigmundai.eu:8080',
                                             "Sigmund 3")
-    sigmund_mcp_relay_enabled = SettingProperty(False, "Sigmund 3")
+    sigmund_mcp_relay_enabled = SettingProperty(True, "Sigmund 3")
     sigmund_mcp_jasp_rpc_url = SettingProperty(
         'http://127.0.0.1:48164/rpc', "Sigmund 3")
     

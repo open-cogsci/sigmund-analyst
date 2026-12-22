@@ -69,7 +69,7 @@ from qtpy.QtWidgets import QDialog
 
 from .... import settings
 from ...jupyter_console import kernel_installer
-from ...sigmund.confirm_run_code_dialog import ConfirmRunCodeDialog
+from ..confirm_run_code_dialog import ConfirmRunCodeDialog
 
 logger = logging.getLogger(__name__)
 

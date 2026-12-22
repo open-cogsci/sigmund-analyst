@@ -158,15 +158,7 @@ class SigmundMCPRelayWidget(RelayWidget):
               relay_url=settings.sigmund_mcp_relay_url,
               providers=self.providers(),
               browser_profile_dir=BROWSER_PROFILE_DIR)
-        self.switch_to_sigmund_2.connect(self._switch_to_sigmund_2)
-
-    def _switch_to_sigmund_2(self):
-        settings.sigmund_mcp_relay_enabled = False
-        QMessageBox.information(
-            self,
-            "Restart required",
-            "Please restart the app to switch to Sigmund 2."
-        )
+        self._switch_version_button.hide()
 
     def providers(self):
         providers = {
