@@ -10,16 +10,15 @@ intentionally small and conservative; they are not a complete security model.
 """
 
 from __future__ import annotations
-
 import ast
 from dataclasses import dataclass
 from functools import lru_cache
 import logging
 import re
 import shlex
-
 from tree_sitter import Language, Node, Parser
 import tree_sitter_bash
+from ... import settings
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +47,8 @@ class RiskAssessment:
 
     @property
     def requires_confirmation(self) -> bool:
-        return bool(self.findings) or self.uncertain
+        return bool(self.findings) or \
+            (self.uncertain and not settings.sigmund_mcp_relay_unsafe)
 
     def merge(self, other: RiskAssessment) -> RiskAssessment:
         return RiskAssessment(

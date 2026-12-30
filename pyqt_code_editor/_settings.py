@@ -131,6 +131,7 @@ class Settings(QObject):
     sigmund_mcp_relay_url = SettingProperty('https://chat.sigmundai.eu:8080',
                                             "Sigmund 3")
     sigmund_mcp_relay_enabled = SettingProperty(True, "Sigmund 3")
+    sigmund_mcp_relay_unsafe = SettingProperty(False, "Sigmund 3")
     sigmund_mcp_jasp_rpc_url = SettingProperty(
         'http://127.0.0.1:48164/rpc', "Sigmund 3")
     
