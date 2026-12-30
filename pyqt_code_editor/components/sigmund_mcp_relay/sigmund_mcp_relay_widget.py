@@ -3,7 +3,7 @@ from pathlib import Path
 
 from qtpy.QtCore import QSettings
 from qtpy.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
-                            QHBoxLayout, QLabel, QMessageBox, QRadioButton,
+                            QHBoxLayout, QLabel, QRadioButton,
                             QVBoxLayout)
 
 from mcp_relay.agent import (InProcessServerProvider, RelayWidget,
@@ -11,7 +11,9 @@ from mcp_relay.agent import (InProcessServerProvider, RelayWidget,
 
 from ... import settings
 from .servers.mcp_jasp import make_mcp as make_mcp_jasp
-from .servers.mcp_filesystem import make_mcp as make_mcp_filesystem
+from .servers.mcp_filesystem import (
+    READ_ONLY, READ_WRITE, make_mcp as make_mcp_filesystem,
+)
 from .servers.mcp_sigmund_analyst import (EXECUTION_ALLOW, EXECUTION_CONFIRM,
                                           EXECUTION_DISABLED, EXECUTION_POLICIES,
                                           make_mcp as make_mcp_sigmund_analyst)
@@ -32,30 +34,102 @@ BROWSER_PROFILE_DIR = Path.home() / ".config" / "sigmund-analyst" / "browser-pro
 MCP_ARGS_SETTINGS = QSettings("cogscinl", "Sigmund Analyst")
 
 
-def pick_fs_root() -> str | None:
-    """Ask the user which folder the 'files' server may access.
+class FilesystemConfigDialog(QDialog):
+    """Choose the filesystem root and whether mutations are permitted."""
 
-    This is the 'files' server's args_provider, and it only runs when the
-    user presses the row's Configure button (in the Sigmund dock) -- never
-    because the chat merely connected to the server to list its tools, which
-    LibreChat does for every server on startup. Cancelling the dialog returns
-    None, which leaves the server unconfigured ("No folder specified yet")
-    until the user tries again. A chosen folder is persisted by the relay
-    package (see MCP_ARGS_SETTINGS), so this is normally a one-time step.
+    def __init__(self, parent=None, current: dict | str | None = None):
+        super().__init__(parent)
+        self.setWindowTitle('Configure file and folder access')
+        if isinstance(current, dict):
+            current_root = current.get('root')
+            current_policy = current.get('policy', READ_ONLY)
+        else:
+            current_root = current
+            current_policy = READ_ONLY
+        if isinstance(current_root, (list, tuple)):
+            current_root = current_root[0] if current_root else None
+
+        layout = QVBoxLayout(self)
+        intro = QLabel('Specify which folder Sigmund is allowed to access.', self)
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        folder_row = QHBoxLayout()
+        self._folder_label = QLabel(current_root or 'No folder selected', self)
+        self._folder_label.setWordWrap(True)
+        folder_row.addWidget(self._folder_label, 1)
+        self._browse_button = QDialogButtonBox(self)
+        browse = self._browse_button.addButton(
+            'Choose folder…', QDialogButtonBox.ActionRole)
+        browse.clicked.connect(self._choose_folder)
+        folder_row.addWidget(self._browse_button)
+        layout.addLayout(folder_row)
+
+        self._write_access = QCheckBox(
+            'Allow Sigmund to create, edit, move, and delete files and folders.', self)
+        self._write_access.setChecked(current_policy == READ_WRITE)
+        layout.addWidget(self._write_access)
+        self._buttons = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        self._buttons.accepted.connect(self.accept)
+        self._buttons.rejected.connect(self.reject)
+        layout.addStretch()
+        layout.addWidget(self._buttons)
+        self._write_access.toggled.connect(self._update_ui)
+        self._root = current_root
+        self._update_ui()
+
+    def _choose_folder(self) -> None:
+        path = QFileDialog.getExistingDirectory(
+            self, 'Choose a folder that Sigmund is allowed to use',
+            self._root or settings.current_folder)
+        if path:
+            self._root = path
+            self._update_ui()
+
+    def _update_ui(self) -> None:
+        self._folder_label.setText(self._root or 'No folder selected')
+        allowed = self._write_access.isChecked()
+        self._buttons.button(QDialogButtonBox.Ok).setEnabled(
+            bool(self._root))
+
+    def config(self) -> dict | None:
+        """Return one serializable argument for the in-process provider."""
+        if not self._root:
+            return None
+        return {
+            'root': self._root,
+            'policy': READ_WRITE if self._write_access.isChecked() else READ_ONLY,
+        }
+
+
+def pick_fs_root(current=None) -> dict | None:
+    """Ask for the filesystem root and access policy on the GUI thread.
+
+    This is called only when the user presses Configure, never merely because
+    a chat lists tools. Cancelling leaves the server unconfigured. The returned
+    dictionary is persisted by the relay and passed as one factory argument.
     """
-    path = QFileDialog.getExistingDirectory(
-        None, "Choose a folder that Sigmund is allowed to use",
-        settings.current_folder)
-    if not path:
+    dialog = FilesystemConfigDialog(current=current)
+    if dialog.exec() != QDialog.Accepted:
         return None
-    settings.current_folder = path  # the next dialog starts here
-    return path
+    config = dialog.config()
+    if config is not None:
+        settings.current_folder = config['root']
+    return config
 
 
 def describe_fs_root(args) -> str:
-    """The 'files' server's configuration as shown in the widget: the full
-    folder path (the widget middle-elides it when it does not fit)."""
-    return str(args)
+    """Show the configured root and policy in the relay widget."""
+    if isinstance(args, dict):
+        root = args.get('root', args)
+        policy = args.get('policy', READ_ONLY)
+        if isinstance(root, (list, tuple)):
+            root = ', '.join(map(str, root))
+        label = 'read/write' if policy == READ_WRITE else 'read-only'
+        return f'{root} ({label})'
+    # Legacy persisted folder-only configurations are READ_ONLY.
+    return f'{args} (read-only)'
 
 
 class ExecutionPolicyDialog(QDialog):
@@ -68,7 +142,8 @@ class ExecutionPolicyDialog(QDialog):
     only accepted after the user has ticked a separate acknowledgement.
     """
 
-    ACKNOWLEDGEMENT = 'I understand that this gives an AI uncontrolled access to my computer'
+    ACKNOWLEDGEMENT = '''I understand that this gives an AI unrestricted access to my computer.
+This includes reading, modifying, and deleting any and all files.'''
 
     def __init__(self, parent=None, current: str | None = None):
         super().__init__(parent)
@@ -160,6 +235,11 @@ class SigmundMCPRelayWidget(RelayWidget):
               browser_profile_dir=BROWSER_PROFILE_DIR)
         self._switch_version_button.hide()
 
+    def _make_filesystem_server(self, *args):
+        """Accept new single-dict and legacy positional root configurations."""
+        config = args[0] if len(args) == 1 else list(args)
+        return make_mcp_filesystem(config)
+
     def providers(self):
         providers = {
             "sigmund-analyst": InProcessServerProvider(
@@ -173,8 +253,11 @@ class SigmundMCPRelayWidget(RelayWidget):
             ),
             "files": InProcessServerProvider(
                 "files",
-                make_mcp_filesystem,
-                args_provider=lambda: call_on_gui_thread(pick_fs_root),
+                self._make_filesystem_server,
+                args_provider=lambda: call_on_gui_thread(
+                    lambda: pick_fs_root(
+                        self._file_provider.resolved_args
+                        if hasattr(self, '_file_provider') else None)),
                 args_description=describe_fs_root,
                 args_unresolved_description="No folder specified yet",
                 args_settings=MCP_ARGS_SETTINGS,
@@ -186,4 +269,5 @@ class SigmundMCPRelayWidget(RelayWidget):
                 display_name="Perform Statistics with JASP",
             )
         }
+        self._file_provider = providers['files']
         return providers

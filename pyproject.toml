@@ -29,6 +29,7 @@ dependencies = [
     "qtconsole",
     "sigmund-mcp-relay>=0.4.0",
     "tree-sitter",
+    "tree-sitter-bash",
     "tree-sitter-javascript",
     "tree-sitter-json",
     "tree-sitter-html",

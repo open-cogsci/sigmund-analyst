@@ -5,6 +5,7 @@ This is the in-process counterpart of the classic STDio
 inside the IDE process on in-memory streams (one instance per relay
 session) instead of as an ``npx`` subprocess.
 """
+import errno
 import os
 import json
 import shutil
@@ -19,6 +20,7 @@ import logging
 
 from mcp_relay.agent import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +30,32 @@ logger = logging.getLogger(__name__)
 # entries, and a walk that reaches the cap ends with an error rather than a
 # partial result. Excluded entries do not count.
 MAX_VISITED_ENTRIES = 100_000
+
+# Access policy for the filesystem server, chosen with its root folder in the
+# relay widget. READ_ONLY is the safe default, including for legacy saved
+# folder-only configurations and direct make_mcp(root) callers.
+READ_ONLY = 'read_only'
+READ_WRITE = 'read_write'
+FILESYSTEM_POLICIES = (READ_ONLY, READ_WRITE)
+
+WRITE_REFUSED = (
+    'Filesystem write access is disabled: this server is READ_ONLY. Tell the '
+    'user to enable write operations in the Access Files and Folders '
+    'configuration; do not retry the operation.'
+)
+
+WRITE_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=False,
+    open_world_hint=False,
+)
+DELETE_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=True,
+    idempotent_hint=False,
+    open_world_hint=False,
+)
 
 
 def expand_home(filepath: str) -> str:
@@ -151,6 +179,38 @@ def validate_path(requested_path: str, allowed_directories: list[str]) -> str:
         )
 
     return real_path
+
+
+def validate_deletion_path(requested_path: str,
+                           allowed_directories: list[str]) -> str:
+    """Validate a deletion target without following its final symlink.
+
+    Unlike validate_path(), this function canonicalizes only the parent. The
+    final component is inspected with lstat() by the deletion tools, so a
+    symlink itself can be unlinked without deleting its target. Configured
+    allowed roots are never valid deletion targets, including when several
+    roots are nested.
+    """
+    absolute = normalize_path(os.path.abspath(expand_home(requested_path)))
+    parent, name = os.path.split(absolute)
+    if not name:
+        raise ToolError(f'Refusing to delete filesystem root: {requested_path}')
+
+    canonical_parent = normalize_path(os.path.realpath(parent))
+    candidate = normalize_path(os.path.join(canonical_parent, name))
+    # Refuse the root itself and any ancestor of a (possibly nested) root.
+    # Otherwise deleting an intermediate directory could recursively remove a
+    # separately configured root even though that root was not named directly.
+    if any(Path(root).is_relative_to(Path(candidate))
+           for root in allowed_directories):
+        raise ToolError(
+            f'Refusing to delete an allowed root or its parent directory: '
+            f'{requested_path}')
+    if not is_within_allowed(canonical_parent, allowed_directories):
+        raise ToolError(
+            f'Access denied - path outside allowed directories: {absolute} '
+            f'not in {", ".join(allowed_directories)}')
+    return candidate
 
 
 def normalize_line_endings(text: str) -> str:
@@ -569,33 +629,80 @@ def build_directory_tree(current_path: str, allowed_directories: list[str],
     return walk(current_path, depth)
 
 
-def make_mcp(allowed_roots: str | os.PathLike | list[str] | list[os.PathLike]) -> MCPServer:
+def _filesystem_config(allowed_roots, policy) -> tuple[list, str]:
+    """Normalize direct and persisted filesystem configuration arguments.
+
+    The relay widget passes one dictionary with ``root`` and ``policy`` so the
+    provider does not expand them into separate positional arguments. Legacy
+    strings, paths, and lists of roots remain supported and are READ_ONLY.
+    """
+    if isinstance(allowed_roots, dict):
+        if policy is not None:
+            raise ValueError('Policy was supplied twice')
+        unknown = set(allowed_roots) - {'root', 'policy'}
+        if unknown:
+            raise ValueError(f'Unknown filesystem settings: {sorted(unknown)}')
+        if 'root' not in allowed_roots:
+            raise ValueError('Filesystem configuration has no root')
+        policy = allowed_roots.get('policy', READ_ONLY)
+        allowed_roots = allowed_roots['root']
+    if policy is None:
+        policy = READ_ONLY
+    if policy not in FILESYSTEM_POLICIES:
+        raise ValueError(f'Unknown filesystem policy: {policy!r}')
+    if isinstance(allowed_roots, (str, os.PathLike)):
+        allowed_roots = [allowed_roots]
+    return allowed_roots, policy
+
+
+def _remove_tree_without_following_symlinks(path: str) -> None:
+    """Remove a real directory tree without traversing directory symlinks.
+
+    The top-level link check rejects symbolic links. shutil.rmtree() does not
+    follow directory symlinks inside the tree and uses its fd-based,
+    symlink-attack-resistant implementation on platforms that provide the
+    required primitives.
+    """
+    root_stat = os.lstat(path)
+    if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+        raise ToolError(f'Not a real directory (possibly a symlink): {path}')
+    shutil.rmtree(path)
+
+
+def make_mcp(allowed_roots: str | os.PathLike | list[str] | list[os.PathLike] | dict,
+             policy: str | None = None) -> MCPServer:
     """Build an in-process MCP filesystem server restricted to allowed roots.
 
-    Called once per relay session by ``InProcessServerProvider`` with the
-    value returned by the provider's ``args_provider`` (typically the folder
-    picked by the user). Returns a fresh ``MCPServer`` whose tools close over
-    this session's allowed directories.
+    Called once per relay session by ``InProcessServerProvider``. The widget
+    supplies a dictionary with ``root`` and ``policy``. Legacy root-only
+    arguments remain supported and default to READ_ONLY.
 
     Args:
-        allowed_roots: A single root path, or a list of root paths, that the
-            server is allowed to access
+        allowed_roots: Root path(s), or a dict with ``root`` and ``policy``.
+        policy: READ_ONLY or READ_WRITE; defaults to READ_ONLY. READ_WRITE
+            authorizes all mutating tools, including deletion.
 
     Returns:
         MCPServer: A new in-process MCP server exposing the filesystem tools
 
     Raises:
-        ValueError: If a root does not exist or is not a directory
+        ValueError: If a root does not exist, is not a directory, or the
+            configuration/policy is invalid.
     """
-    if isinstance(allowed_roots, (str, os.PathLike)):
-        allowed_roots = [allowed_roots]
+    allowed_roots, policy = _filesystem_config(allowed_roots, policy)
     # Canonicalize the same way validate_path canonicalizes requested paths,
     # so both sides of the containment check share one representation.
     allowed_directories = [canonical_path(str(d)) for d in allowed_roots]
     validate_allowed_directories(allowed_directories)
-    logger.info(f"In-process filesystem MCP server, allowed directories: {allowed_directories}")
+    logger.info(
+        'In-process filesystem MCP server, policy=%s, allowed directories: %s',
+        policy, allowed_directories)
 
     server = MCPServer("files")
+
+    def require_write() -> None:
+        if policy != READ_WRITE:
+            raise ToolError(WRITE_REFUSED)
 
     @server.tool()
     def read_file(path: str) -> str:
@@ -646,12 +753,15 @@ def make_mcp(allowed_roots: str | os.PathLike | list[str] | list[os.PathLike]) -
 
         return "\n---\n".join(results)
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True,
+        idempotent_hint=False, open_world_hint=False))
     def write_file(path: str, content: str) -> str:
         """Create a new file or completely overwrite an existing file with new content.
 
-        Use with caution as it will overwrite existing files without warning.
-        Handles text content with proper encoding. Only works within allowed directories.
+        Requires the READ_WRITE policy. Use with caution as it will overwrite
+        existing files. Handles text content with proper encoding. Only works
+        within allowed directories.
 
         Args:
             path (str): Path to the file to write
@@ -660,6 +770,7 @@ def make_mcp(allowed_roots: str | os.PathLike | list[str] | list[os.PathLike]) -
         Returns:
             str: A message indicating success
         """
+        require_write()
         valid_path = validate_path(path, allowed_directories)
 
         os.makedirs(os.path.dirname(valid_path), exist_ok=True)
@@ -669,9 +780,13 @@ def make_mcp(allowed_roots: str | os.PathLike | list[str] | list[os.PathLike]) -
 
         return f"Successfully wrote to {path}"
 
-    @server.tool()
+    @server.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True,
+        idempotent_hint=False, open_world_hint=False))
     def edit_file(path: str, edits: list[dict[str, str]], dry_run: bool = False) -> str:
         """Make line-based edits to a text file.
+
+        Requires READ_WRITE unless dry_run=True, which only returns a diff.
 
         Each edit replaces its oldText with newText: matching is exact first (with line
         endings normalized), falling back to a match whose lines need only equal each
@@ -690,6 +805,8 @@ def make_mcp(allowed_roots: str | os.PathLike | list[str] | list[os.PathLike]) -
         Returns:
             str: A git-style diff showing the changes made
         """
+        if not dry_run:
+            require_write()
         valid_path = validate_path(path, allowed_directories)
 
         edit_operations = [
@@ -699,11 +816,12 @@ def make_mcp(allowed_roots: str | os.PathLike | list[str] | list[os.PathLike]) -
 
         return apply_file_edits(valid_path, edit_operations, dry_run)
 
-    @server.tool()
+    @server.tool(annotations=WRITE_ANNOTATIONS)
     def create_directory(path: str) -> str:
         """Create a new directory or ensure a directory exists.
 
-        Can create multiple nested directories in one operation. If the directory already exists,
+        Requires the READ_WRITE policy. Can create multiple nested directories
+        in one operation. If the directory already exists,
         this operation will succeed silently. Perfect for setting up directory
         structures for projects or ensuring required paths exist. Only works within allowed directories.
 
@@ -713,9 +831,100 @@ def make_mcp(allowed_roots: str | os.PathLike | list[str] | list[os.PathLike]) -
         Returns:
             str: A message indicating success
         """
+        require_write()
         valid_path = validate_path(path, allowed_directories)
         os.makedirs(valid_path, exist_ok=True)
         return f"Successfully created directory {path}"
+
+    @server.tool(annotations=DELETE_ANNOTATIONS)
+    def delete_file(path: str) -> str:
+        """Delete a file or a symbolic link itself.
+
+        Requires READ_WRITE. Directories are rejected; use delete_directory
+        for those. A symbolic link is unlinked without deleting its target.
+        Allowed root directories and paths outside them are never deleted.
+
+        Args:
+            path: File or symbolic link to delete.
+
+        Returns:
+            A message confirming deletion.
+        """
+        require_write()
+        valid_path = validate_deletion_path(path, allowed_directories)
+        try:
+            mode = os.lstat(valid_path).st_mode
+        except FileNotFoundError:
+            raise ToolError(f'File not found: {path}') from None
+        except OSError as e:
+            raise ToolError(f'Cannot inspect {path}: {e}') from e
+        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            raise ToolError(
+                f'Not a file or symbolic link: {path}. '
+                'Use delete_directory for directories.')
+
+        try:
+            os.unlink(valid_path)
+        except FileNotFoundError:
+            raise ToolError(f'File not found: {path}') from None
+        except OSError as e:
+            raise ToolError(f'Could not delete {path}: {e}') from e
+        return f'Successfully deleted {path}'
+
+    @server.tool(annotations=DELETE_ANNOTATIONS)
+    def delete_directory(path: str, recursive: bool = False) -> str:
+        """Delete a directory.
+
+        Requires READ_WRITE. By default only an empty directory is removed.
+        Set recursive=True to remove the complete tree without following
+        symbolic links. Symbolic links themselves and configured allowed roots
+        are refused. Paths outside the allowed roots are never deleted.
+
+        Args:
+            path: Real directory to delete, not a symbolic link.
+            recursive: If False (default), require an empty directory. If True,
+                delete all contents and then the directory.
+
+        Returns:
+            A message confirming deletion.
+        """
+        require_write()
+        valid_path = validate_deletion_path(path, allowed_directories)
+        try:
+            mode = os.lstat(valid_path).st_mode
+        except FileNotFoundError:
+            raise ToolError(f'Directory not found: {path}') from None
+        except OSError as e:
+            raise ToolError(f'Cannot inspect {path}: {e}') from e
+        if stat.S_ISLNK(mode):
+            raise ToolError(
+                f'Refusing to delete symbolic link as a directory: {path}. '
+                'Use delete_file to remove the link itself.')
+        if not stat.S_ISDIR(mode):
+            raise ToolError(f'Not a directory: {path}')
+        if not recursive:
+            try:
+                non_empty = bool(os.listdir(valid_path))
+            except OSError as e:
+                raise ToolError(f'Cannot inspect {path}: {e}') from e
+            if non_empty:
+                raise ToolError(
+                    f'Directory is not empty: {path}. '
+                    'Set recursive=True only if complete deletion is intended.')
+
+        try:
+            if recursive:
+                _remove_tree_without_following_symlinks(valid_path)
+            else:
+                os.rmdir(valid_path)
+        except OSError as e:
+            if not recursive and e.errno in {errno.ENOTEMPTY, errno.EEXIST}:
+                raise ToolError(
+                    f'Directory is not empty: {path}. '
+                    'Set recursive=True only if complete deletion is intended.'
+                ) from e
+            raise ToolError(f'Could not delete directory {path}: {e}') from e
+        return f'Successfully deleted directory {path}'
 
     @server.tool()
     def list_directory(path: str) -> str:
@@ -793,11 +1002,12 @@ def make_mcp(allowed_roots: str | os.PathLike | list[str] | list[os.PathLike]) -
         tree_dict = [tree_entry_to_dict(entry) for entry in tree_data]
         return json.dumps(tree_dict, indent=2)
 
-    @server.tool()
+    @server.tool(annotations=WRITE_ANNOTATIONS)
     def move_file(source: str, destination: str) -> str:
         """Move or rename files and directories.
 
-        Can move files between directories and rename them in a single operation.
+        Requires the READ_WRITE policy. Can move files between directories
+        and rename them in a single operation.
         If the destination exists, the operation will fail. Works across different directories
         and can be used for simple renaming within the same directory.
         Both source and destination must be within allowed directories.
@@ -809,6 +1019,7 @@ def make_mcp(allowed_roots: str | os.PathLike | list[str] | list[os.PathLike]) -
         Returns:
             str: A message indicating success
         """
+        require_write()
         valid_source_path = validate_path(source, allowed_directories)
         valid_dest_path = validate_path(destination, allowed_directories)
 

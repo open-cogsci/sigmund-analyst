@@ -509,7 +509,7 @@ def test_policy_is_stated_in_tool_description(policy_session, policy):
     note = {
         'disabled': 'DISABLED',
         'confirm': 'approve every command',
-        'allow': 'WITHOUT the user reviewing',
+        'allow': 'always require user approval',
     }[policy]
     for name in ('execute_python', 'execute_shell'):
         assert note in (tools[name].description or ''), (name, policy)
@@ -534,7 +534,8 @@ def test_policy_confirm_asks_and_runs_when_approved(policy_session, monkeypatch)
     session, console = policy_session('confirm')
     asked = []
 
-    def fake_confirm(self, code, language):
+    def fake_confirm(self, code, language, assessment=None,
+                     working_directory=None):
         asked.append((code, language))
         return True
 
@@ -550,7 +551,7 @@ def test_policy_confirm_asks_and_runs_when_approved(policy_session, monkeypatch)
 def test_policy_confirm_declined_command_is_cancelled(policy_session, monkeypatch):
     session, console = policy_session('confirm')
     monkeypatch.setattr(mcp_sigmund_analyst._GuiBridge, '_run_confirm',
-                        lambda self, code, language: False)
+                        lambda self, code, language, *args, **kwargs: False)
     text = _text(session.call_tool('execute_python', {'code': 'print(1)'}))
     # A declined command is not the same as execution being disabled
     assert text == mcp_sigmund_analyst.ACTION_CANCELLED
@@ -561,7 +562,7 @@ def test_policy_allow_runs_without_asking(policy_session, monkeypatch):
     session, console = policy_session('allow')
     monkeypatch.setattr(
         mcp_sigmund_analyst._GuiBridge, '_run_confirm',
-        lambda self, code, language: pytest.fail('confirmation dialog was shown'))
+        lambda self, code, language, *args, **kwargs: pytest.fail('confirmation dialog was shown'))
     monkeypatch.setattr(mcp_sigmund_analyst, 'time', _NoSleep)
     text = _text(session.call_tool('execute_python', {'code': 'print(1)'}))
     console.execute_code.assert_called_once_with('print(1)')
@@ -577,7 +578,7 @@ def test_policy_allow_runs_shell_without_asking(policy_session):
 def test_policy_confirm_shell_declined(policy_session, monkeypatch):
     session, _ = policy_session('confirm')
     monkeypatch.setattr(mcp_sigmund_analyst._GuiBridge, '_run_confirm',
-                        lambda self, code, language: False)
+                        lambda self, code, language, *args, **kwargs: False)
     text = _text(session.call_tool('execute_shell', {'code': 'echo should-not-run'}))
     assert text == mcp_sigmund_analyst.ACTION_CANCELLED
 
@@ -589,6 +590,115 @@ def test_editor_tools_ignore_the_policy(policy_session, tmp_path):
     text = _text(session.call_tool('open_file', {'path': path}))
     assert text == f'Opened {path}'
     assert _state(session)['active_file'] == path
+
+
+# ----------------------------------------------------------------------
+# Mandatory risk gate under EXECUTION_ALLOW
+# ----------------------------------------------------------------------
+def test_allow_risk_gate_declined_python_executes_nothing(
+        policy_session, monkeypatch):
+    session, console = policy_session('allow')
+    asked = []
+
+    def fake_confirm(self, code, language, assessment=None,
+                     working_directory=None):
+        asked.append((code, language, assessment, working_directory))
+        return False
+
+    monkeypatch.setattr(mcp_sigmund_analyst._GuiBridge, '_run_confirm', fake_confirm)
+    text = _text(session.call_tool('execute_python', {
+        'code': 'import shutil\nshutil.rmtree("/tmp/example")'}))
+    assert text == mcp_sigmund_analyst.ACTION_CANCELLED
+    console.execute_code.assert_not_called()
+    assert len(asked) == 1
+    assert asked[0][2].requires_confirmation
+    assert asked[0][2].findings
+
+
+def test_allow_risk_gate_approved_python_executes_once(
+        policy_session, monkeypatch):
+    session, console = policy_session('allow')
+    monkeypatch.setattr(
+        mcp_sigmund_analyst._GuiBridge, '_run_confirm',
+        lambda self, code, language, *args, **kwargs: True)
+    monkeypatch.setattr(mcp_sigmund_analyst, 'time', _NoSleep)
+    code = 'import os\nos.remove("example")'
+    session.call_tool('execute_python', {'code': code})
+    console.execute_code.assert_called_once_with(code)
+
+
+def test_allow_risk_gate_declined_shell_executes_nothing(
+        policy_session, monkeypatch):
+    session, _ = policy_session('allow')
+    asked = []
+
+    def fake_confirm(self, code, language, assessment=None,
+                     working_directory=None):
+        asked.append(assessment)
+        return False
+
+    monkeypatch.setattr(mcp_sigmund_analyst._GuiBridge, '_run_confirm', fake_confirm)
+    fake_run = MagicMock(side_effect=AssertionError('the shell was used'))
+    monkeypatch.setattr(mcp_sigmund_analyst.subprocess, 'run', fake_run)
+    text = _text(session.call_tool(
+        'execute_shell', {'code': 'rm -rf /tmp/example'}))
+    assert text == mcp_sigmund_analyst.ACTION_CANCELLED
+    fake_run.assert_not_called()
+    assert asked and asked[0].findings
+
+
+def test_allow_uncertain_shell_requires_confirmation(policy_session, monkeypatch):
+    session, _ = policy_session('allow')
+    asked = []
+
+    def fake_confirm(self, code, language, assessment=None,
+                     working_directory=None):
+        asked.append(assessment)
+        return False
+
+    monkeypatch.setattr(mcp_sigmund_analyst._GuiBridge, '_run_confirm', fake_confirm)
+    text = _text(session.call_tool('execute_shell', {'code': 'echo $HOME'}))
+    assert text == mcp_sigmund_analyst.ACTION_CANCELLED
+    assert asked and asked[0].uncertain
+
+
+def test_allow_analyzer_exception_fails_closed(policy_session, monkeypatch):
+    session, console = policy_session('allow')
+    asked = []
+
+    def broken(_code, _language):
+        raise RuntimeError('analyzer unavailable')
+
+    def fake_confirm(self, code, language, assessment=None,
+                     working_directory=None):
+        asked.append(assessment)
+        return False
+
+    monkeypatch.setattr(mcp_sigmund_analyst, 'assess_code', broken)
+    monkeypatch.setattr(mcp_sigmund_analyst._GuiBridge, '_run_confirm', fake_confirm)
+    text = _text(session.call_tool('execute_python', {'code': 'print(1)'}))
+    assert text == mcp_sigmund_analyst.ACTION_CANCELLED
+    console.execute_code.assert_not_called()
+    assert asked and asked[0].uncertain
+
+
+def test_confirmation_dialog_shows_risks_and_working_directory(qapp, tmp_path):
+    from qtpy.QtWidgets import QLabel
+    from pyqt_code_editor.components.sigmund_mcp_relay.confirm_run_code_dialog \
+        import ConfirmRunCodeDialog
+    from pyqt_code_editor.components.sigmund_mcp_relay.execution_risk \
+        import assess_python
+
+    code = 'import shutil\nshutil.rmtree("x")'
+    dialog = ConfirmRunCodeDialog(
+        None, code, 'python', assessment=assess_python(code),
+        working_directory=str(tmp_path))
+    try:
+        labels = [label.text() for label in dialog.findChildren(QLabel)]
+        assert any('Detected risks:' in text for text in labels)
+        assert any(str(tmp_path) in text for text in labels)
+    finally:
+        dialog.close()
 
 
 # ----------------------------------------------------------------------
@@ -929,7 +1039,8 @@ def test_kernel_start_asks_for_confirmation(policy_session, monkeypatch, target)
         for name in console.kernel_names}
     asked = []
 
-    def fake_confirm(self, code, language):
+    def fake_confirm(self, code, language, assessment=None,
+                     working_directory=None):
         asked.append((code, language))
         return True
 
@@ -946,7 +1057,7 @@ def test_kernel_start_declined_is_cancelled(policy_session, monkeypatch):
     console.refresh_kernel_menu = lambda: list(console.kernel_names)
     console.available_kernels = {}
     monkeypatch.setattr(mcp_sigmund_analyst._GuiBridge, '_run_confirm',
-                        lambda self, code, language: False)
+                        lambda self, code, language, *args, **kwargs: False)
     text = _text(session.call_tool(
         'start_python_kernel', {'name_or_python_executable': sys.executable}))
     assert text == mcp_sigmund_analyst.ACTION_CANCELLED
@@ -957,7 +1068,7 @@ def test_kernel_start_declined_is_cancelled(policy_session, monkeypatch):
 def test_start_python_kernel_description_states_the_policy(policy_session):
     for policy, note in (('disabled', 'DISABLED'),
                          ('confirm', 'approve every command'),
-                         ('allow', 'WITHOUT the user reviewing')):
+                         ('allow', 'always require user approval')):
         session, _ = _kernel_session(policy_session, policy)
         tools = {t.name: t for t in session.list_tools().tools}
         assert note in (tools['start_python_kernel'].description or ''), policy

@@ -70,6 +70,7 @@ from qtpy.QtWidgets import QDialog
 from .... import settings
 from ...jupyter_console import kernel_installer
 from ..confirm_run_code_dialog import ConfirmRunCodeDialog
+from ..execution_risk import EMPTY_ASSESSMENT, RiskAssessment, assess_code
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +83,7 @@ MAX_UNSAVED_BUFFER = 50_000  # characters; guards against huge unsaved buffers
 # server, chosen by the user (see sigmund_mcp_relay_widget.pick_execution_policy).
 EXECUTION_DISABLED = 'disabled'  # tools exist, but refuse to run anything
 EXECUTION_CONFIRM = 'confirm'  # the user approves every command
-EXECUTION_ALLOW = 'allow'  # commands run without confirmation
+EXECUTION_ALLOW = 'allow'  # routine commands run; risks always confirm
 EXECUTION_POLICIES = (EXECUTION_DISABLED, EXECUTION_CONFIRM, EXECUTION_ALLOW)
 
 EXECUTION_REFUSED = (
@@ -175,9 +176,10 @@ Qt's documented thread-safe way to hand work to another thread.
         """
         return self.call(lambda: self._run_python(code))
 
-    def confirm(self, code, language):
+    def confirm(self, code, language, assessment=None, working_directory=None):
         """Ask the user for confirmation on the GUI thread; blocks until answered."""
-        return self.call(lambda: self._run_confirm(code, language))
+        return self.call(lambda: self._run_confirm(
+            code, language, assessment, working_directory))
 
     # ------------------------------------------------------------------
     # Kernel tools (see make_mcp): the console lives on the GUI thread.
@@ -231,8 +233,11 @@ Qt's documented thread-safe way to hand work to another thread.
         finally:
             box['event'].set()
 
-    def _run_confirm(self, code, language):
-        dialog = ConfirmRunCodeDialog(self._app, code, language)
+    def _run_confirm(self, code, language, assessment=None,
+                     working_directory=None):
+        dialog = ConfirmRunCodeDialog(
+            self._app, code, language, assessment=assessment,
+            working_directory=working_directory)
         return dialog.exec() == QDialog.Accepted
 
     def _run_python(self, code):
@@ -567,22 +572,37 @@ def make_mcp(editor_panel):
                 'refusal is not an error, and the command should not be '
                 'retried unless the user asks for it.'),
             EXECUTION_ALLOW: (
-                'Commands run immediately, WITHOUT the user reviewing or '
-                'approving them. Be careful: prefer the least destructive '
-                'command that does the job, and never run anything the user '
-                'did not ask for.'),
+                'Routine commands run without confirmation. Detected '
+                'destructive operations, sensitive paths, dynamic constructs, '
+                'and code that cannot be analyzed always require user '
+                'approval. This risk gate is not a sandbox; prefer the least '
+                'destructive command that does the job.'),
         }[execution_policy]
         
-        def _confirm(code, language):
-            """The confirmation gate of the execution tools, for the session's
-            policy. Returns None if the command may run, or the message to
-            return instead (the user declined, or execution is disabled).
+        def _confirm(code, language, *, assess=True):
+            """Apply the session policy and the mandatory execution risk gate.
+
+            Returns None if the command may run, or the message to return
+            instead. Kernel-start descriptions use ``assess=False`` because
+            they are not source code; actual Python and shell execution always
+            uses the analyzer. Risk-gate approval is valid for this call only.
             """
             if execution_policy == EXECUTION_DISABLED:
                 return EXECUTION_REFUSED
-            if execution_policy == EXECUTION_ALLOW:
+            assessment = EMPTY_ASSESSMENT
+            if assess:
+                try:
+                    assessment = assess_code(code, language)
+                except Exception as e:  # fail closed if the analyzer itself breaks
+                    logger.exception('Risk assessment failed')
+                    assessment = RiskAssessment(
+                        uncertain=True,
+                        uncertainty_reasons=(f'Risk analyzer failed: {e}',))
+            if execution_policy == EXECUTION_ALLOW \
+                    and not assessment.requires_confirmation:
                 return None
-            if bridge.confirm(code, language):
+            if bridge.confirm(
+                    code, language, assessment, _working_directory()):
                 return None
             return ACTION_CANCELLED        
 
@@ -777,7 +797,8 @@ def make_mcp(editor_panel):
             target = (name_or_python_executable or '').strip()
             if not target:
                 return 'No kernel name or Python executable given.'
-            refusal = _confirm(f'start the Python kernel {target!r}', 'python')
+            refusal = _confirm(
+                f'start the Python kernel {target!r}', 'python', assess=False)
             if refusal:
                 return refusal
             # Resolving reads the kernel list and the project folder, both of
@@ -829,13 +850,15 @@ def make_mcp(editor_panel):
             "is returned. Figures drawn by the code with the inline "
             "matplotlib backend (the default) are returned as images, in "
             "addition to the text output.\n\n"
-            f"Execution policy for this session: {policy_note}")
+            f"Execution policy for this session: {policy_note}\n\n"
+            "Do not use this tool to create, modify, or delete files or folders.")
         execute_shell_description = (
             "Execute a shell command and return its output.\n\n"
             "The command runs with shell=True in the given working directory, "
             "or in the current working directory (the current project folder) "
             "if none is given. stdout and stderr are returned.\n\n"
-            f"Execution policy for this session: {policy_note}")
+            f"Execution policy for this session: {policy_note}\n\n"
+            "Do not use this tool to create, modify, or delete files or folders.")
 
         @server.tool(
             description=execute_python_description,

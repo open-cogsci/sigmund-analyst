@@ -36,9 +36,13 @@ from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
 from pyqt_code_editor.components.sigmund_mcp_relay.servers.mcp_filesystem import (
     _is_excluded,
+    READ_ONLY,
+    READ_WRITE,
+    WRITE_REFUSED,
     canonical_path,
     is_within_allowed,
     make_mcp,
+    validate_deletion_path,
     validate_path,
 )
 
@@ -46,6 +50,7 @@ EXPECTED_TOOLS = {
     "read_file", "read_multiple_files", "write_file", "edit_file",
     "create_directory", "list_directory", "directory_tree", "move_file",
     "search_files", "get_file_info", "list_allowed_directories",
+    "delete_file", "delete_directory",
 }
 
 
@@ -128,6 +133,12 @@ def root(tmp_path):
 
 @pytest.fixture
 def server(root):
+    """A read/write server for tests of mutating tools."""
+    return make_mcp({'root': str(root), 'policy': READ_WRITE})
+
+
+@pytest.fixture
+def read_only_server(root):
     return make_mcp(str(root))
 
 
@@ -522,3 +533,224 @@ class TestMcpSession:
                 await asyncio.wait_for(server_task, 5)
 
         asyncio.run(main())
+
+
+# ---------------------------------------------------------------------------
+# filesystem access policy
+# ---------------------------------------------------------------------------
+
+class TestFilesystemPolicy:
+    def test_legacy_root_defaults_to_read_only(self, read_only_server, root):
+        target = root / 'new.txt'
+        err = call_error(read_only_server, 'write_file', {
+            'path': str(target), 'content': 'x'})
+        assert WRITE_REFUSED in str(err)
+        assert not target.exists()
+        assert text(call(read_only_server, 'read_file', {
+            'path': str(root / 'hello.txt')})) == 'hello world\n'
+
+    @pytest.mark.parametrize(('tool', 'arguments'), [
+        ('write_file', {'path': 'new.txt', 'content': 'x'}),
+        ('edit_file', {'path': 'hello.txt', 'edits': [
+            {'oldText': 'hello', 'newText': 'goodbye'}]}),
+        ('create_directory', {'path': 'new-dir'}),
+        ('move_file', {'source': 'hello.txt', 'destination': 'moved.txt'}),
+        ('delete_file', {'path': 'hello.txt'}),
+        ('delete_directory', {'path': 'empty_dir'}),
+    ])
+    def test_every_mutation_is_refused_before_touching_the_filesystem(
+            self, read_only_server, root, tool, arguments):
+        if 'path' in arguments:
+            arguments['path'] = str(root / arguments['path'])
+        for key in ('source', 'destination'):
+            if key in arguments:
+                arguments[key] = str(root / arguments[key])
+        err = call_error(read_only_server, tool, arguments)
+        assert WRITE_REFUSED in str(err)
+        assert (root / 'hello.txt').read_text() == 'hello world\n'
+        assert not (root / 'new.txt').exists()
+        assert not (root / 'new-dir').exists()
+        assert not (root / 'moved.txt').exists()
+        assert (root / 'empty_dir').is_dir()
+
+    def test_dry_run_edit_is_allowed_but_does_not_write(
+            self, read_only_server, root):
+        target = root / 'hello.txt'
+        result = text(call(read_only_server, 'edit_file', {
+            'path': str(target), 'dry_run': True,
+            'edits': [{'oldText': 'hello', 'newText': 'goodbye'}]}))
+        assert '+goodbye' in result
+        assert target.read_text() == 'hello world\n'
+
+    def test_dict_config_selects_read_write(self, root):
+        server = make_mcp({'root': str(root), 'policy': READ_WRITE})
+        target = root / 'created.txt'
+        call(server, 'write_file', {'path': str(target), 'content': 'ok'})
+        assert target.read_text() == 'ok'
+
+    def test_invalid_policy_and_config_are_rejected(self, root):
+        with pytest.raises(ValueError, match='Unknown filesystem policy'):
+            make_mcp(str(root), policy='admin')
+        with pytest.raises(ValueError, match='no root'):
+            make_mcp({'policy': READ_WRITE})
+        with pytest.raises(ValueError, match='Unknown filesystem settings'):
+            make_mcp({'root': str(root), 'unexpected': True})
+        with pytest.raises(ValueError, match='supplied twice'):
+            make_mcp({'root': str(root)}, policy=READ_WRITE)
+
+
+# ---------------------------------------------------------------------------
+# deletion
+# ---------------------------------------------------------------------------
+
+class TestDeleteFile:
+    def test_deletes_file_without_additional_confirmation(self, server, root):
+        target = root / 'hello.txt'
+        assert 'Successfully deleted' in text(call(
+            server, 'delete_file', {'path': str(target)}))
+        assert not target.exists()
+
+    def test_missing_file_and_wrong_type_are_clean_errors(self, server, root):
+        assert 'File not found' in str(call_error(
+            server, 'delete_file', {'path': str(root / 'missing.txt')}))
+        err = call_error(server, 'delete_file', {'path': str(root / 'sub')})
+        assert 'Not a file or symbolic link' in str(err)
+        assert (root / 'sub').is_dir()
+
+    def test_outside_root_is_denied(self, server, root, tmp_path):
+        outside = tmp_path / 'outside.txt'
+        outside.write_text('keep')
+        err = call_error(server, 'delete_file', {'path': str(outside)})
+        assert 'Access denied' in str(err)
+        assert outside.read_text() == 'keep'
+
+    def test_allowed_root_cannot_be_deleted(self, server, root):
+        err = call_error(server, 'delete_directory', {
+            'path': str(root), 'recursive': True})
+        assert 'allowed root' in str(err)
+        assert root.is_dir()
+
+    def test_file_symlink_is_unlinked_not_its_target(self, server, root, tmp_path):
+        outside = tmp_path / 'outside.txt'
+        outside.write_text('keep')
+        link = root / 'link.txt'
+        make_symlink(outside, link)
+        call(server, 'delete_file', {'path': str(link)})
+        assert not link.exists()
+        assert outside.read_text() == 'keep'
+
+    def test_symlink_escape_is_denied(self, server, root, tmp_path):
+        outside = tmp_path / 'outside'
+        outside.mkdir()
+        (outside / 'keep.txt').write_text('keep')
+        make_symlink(outside, root / 'escape')
+        err = call_error(server, 'delete_file', {
+            'path': str(root / 'escape' / 'keep.txt')})
+        assert 'Access denied' in str(err)
+        assert (outside / 'keep.txt').read_text() == 'keep'
+
+
+class TestDeleteDirectory:
+    def test_empty_directory_default(self, server, root):
+        target = root / 'empty_dir'
+        call(server, 'delete_directory', {'path': str(target)})
+        assert not target.exists()
+
+    def test_non_empty_directory_requires_recursive(self, server, root):
+        target = root / 'sub'
+        err = call_error(server, 'delete_directory', {'path': str(target)})
+        assert 'not empty' in str(err)
+        assert (target / 'nested.py').exists()
+
+    def test_recursive_delete_removes_tree(self, server, root):
+        target = root / 'sub'
+        assert 'Successfully deleted directory' in text(call(
+            server, 'delete_directory', {'path': str(target), 'recursive': True}))
+        assert not target.exists()
+
+    def test_recursive_delete_does_not_follow_symlink(self, server, root, tmp_path):
+        outside = tmp_path / 'outside'
+        outside.mkdir()
+        (outside / 'keep.txt').write_text('keep')
+        target = root / 'tree'
+        target.mkdir()
+        (target / 'local.txt').write_text('delete')
+        make_symlink(outside, target / 'external-link')
+        call(server, 'delete_directory', {
+            'path': str(target), 'recursive': True})
+        assert not target.exists()
+        assert (outside / 'keep.txt').read_text() == 'keep'
+
+    def test_directory_symlink_is_rejected(self, server, root, tmp_path):
+        outside = tmp_path / 'outside'
+        outside.mkdir()
+        link = root / 'directory-link'
+        make_symlink(outside, link)
+        err = call_error(server, 'delete_directory', {
+            'path': str(link), 'recursive': True})
+        assert 'symbolic link' in str(err)
+        assert link.is_symlink()
+        assert outside.is_dir()
+
+    def test_file_is_rejected(self, server, root):
+        err = call_error(server, 'delete_directory', {
+            'path': str(root / 'hello.txt')})
+        assert 'Not a directory' in str(err)
+        assert (root / 'hello.txt').exists()
+
+    def test_parent_of_nested_allowed_root_is_protected(self, tmp_path):
+        outer = tmp_path / 'outer'
+        nested = outer / 'nested'
+        nested.mkdir(parents=True)
+        allowed = [canonical_path(str(outer)), canonical_path(str(nested))]
+        with pytest.raises(ToolError, match='allowed root or its parent'):
+            validate_deletion_path(str(outer), allowed)
+
+
+class TestDeletionAnnotationsAndSchemas:
+    def test_annotations(self, server):
+        tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+        for name in ('delete_file', 'delete_directory'):
+            annotations = tools[name].annotations
+            assert annotations.read_only_hint is False
+            assert annotations.destructive_hint is True
+            assert annotations.idempotent_hint is False
+        assert tools['delete_directory'].input_schema['required'] == ['path']
+        recursive = tools['delete_directory'].input_schema['properties']['recursive']
+        assert recursive['default'] is False
+
+
+class TestFilesystemConfigDialog:
+    def test_defaults_to_read_only_and_requires_folder(self, qapp):
+        from qtpy.QtWidgets import QDialogButtonBox
+        from pyqt_code_editor.components.sigmund_mcp_relay.sigmund_mcp_relay_widget \
+            import FilesystemConfigDialog
+
+        dialog = FilesystemConfigDialog()
+        try:
+            assert dialog.config() is None
+            assert not dialog._write_access.isChecked()
+            assert not dialog._buttons.button(QDialogButtonBox.Ok).isEnabled()
+        finally:
+            dialog.close()
+
+    def test_checkbox_selects_read_write(self, qapp, tmp_path):
+        from pyqt_code_editor.components.sigmund_mcp_relay.sigmund_mcp_relay_widget \
+            import FilesystemConfigDialog
+
+        dialog = FilesystemConfigDialog(current=str(tmp_path))
+        try:
+            dialog._write_access.setChecked(True)
+            assert dialog.config() == {
+                'root': str(tmp_path), 'policy': READ_WRITE}
+        finally:
+            dialog.close()
+
+    def test_description_includes_policy(self):
+        from pyqt_code_editor.components.sigmund_mcp_relay.sigmund_mcp_relay_widget \
+            import describe_fs_root
+
+        assert describe_fs_root('/tmp/project') == '/tmp/project (read-only)'
+        assert describe_fs_root({
+            'root': '/tmp/project', 'policy': READ_WRITE
+        }) == '/tmp/project (read/write)'
