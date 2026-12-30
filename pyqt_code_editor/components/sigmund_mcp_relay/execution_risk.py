@@ -19,6 +19,10 @@ import shlex
 from tree_sitter import Language, Node, Parser
 import tree_sitter_bash
 from ... import settings
+from .recursive_delete import (
+    recursive_delete_reason, recursive_delete_text_reason,
+    recursive_git_delete_reason,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,15 +34,17 @@ class RiskFinding:
     rule: str
     message: str
     line: int | None = None
+    high_risk: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class RiskAssessment:
     """The result of inspecting code without executing it.
 
-    Both findings and uncertainty require confirmation. Uncertainty means that
-    the analyzer could not reliably understand the input, not that the input is
-    known to be destructive.
+    High-risk recursive deletion always requires confirmation. Other findings
+    and uncertainty require confirmation unless the hidden unsafe setting is
+    enabled. Uncertainty means that the analyzer could not reliably understand
+    the input, not that the input is known to be destructive.
     """
 
     findings: tuple[RiskFinding, ...] = ()
@@ -47,8 +53,14 @@ class RiskAssessment:
 
     @property
     def requires_confirmation(self) -> bool:
-        return bool(self.findings) or \
-            (self.uncertain and not settings.sigmund_mcp_relay_unsafe)
+        unsafe = settings.sigmund_mcp_relay_unsafe
+        return (any(finding.high_risk for finding in self.findings)
+                or (not unsafe and bool(self.findings))
+                or (self.uncertain and not unsafe))
+
+    @property
+    def high_risk(self) -> bool:
+        return any(finding.high_risk for finding in self.findings)
 
     def merge(self, other: RiskAssessment) -> RiskAssessment:
         return RiskAssessment(
@@ -73,8 +85,10 @@ def _line(node: ast.AST | Node) -> int | None:
     return (point.row if hasattr(point, 'row') else point[0]) + 1
 
 
-def _finding(rule: str, message: str, node: ast.AST | Node) -> RiskFinding:
-    return RiskFinding(rule=rule, message=message, line=_line(node))
+def _finding(rule: str, message: str, node: ast.AST | Node,
+             high_risk: bool = False) -> RiskFinding:
+    return RiskFinding(
+        rule=rule, message=message, line=_line(node), high_risk=high_risk)
 
 
 def _deduplicate(findings: list[RiskFinding]) -> tuple[RiskFinding, ...]:
@@ -91,14 +105,22 @@ def _deduplicate_reasons(reasons: list[str]) -> tuple[str, ...]:
 
 # Fully qualified calls whose direct invocation is review-worthy. The messages
 # describe potential impact; some operations are safe with particular arguments.
-_PYTHON_CALL_RISKS = {
+_HIGH_PYTHON_CALL_RISKS = {
     'shutil.rmtree': ('python-destructive-operation',
                       'recursively deletes a directory tree'),
+    'os.removedirs': ('python-destructive-operation',
+                      'recursively deletes directories'),
+    'distutils.dir_util.remove_tree': (
+        'python-destructive-operation', 'recursively deletes a directory tree'),
+    'setuptools._distutils.dir_util.remove_tree': (
+        'python-destructive-operation', 'recursively deletes a directory tree'),
+}
+
+_PYTHON_CALL_RISKS = {
+    **_HIGH_PYTHON_CALL_RISKS,
     'os.remove': ('python-destructive-operation', 'deletes a file'),
     'os.unlink': ('python-destructive-operation', 'deletes a file'),
     'os.rmdir': ('python-destructive-operation', 'deletes a directory'),
-    'os.removedirs': ('python-destructive-operation',
-                      'recursively deletes directories'),
     'os.rename': ('python-destructive-operation',
                   'moves or overwrites a filesystem path'),
     'os.replace': ('python-destructive-operation',
@@ -225,7 +247,8 @@ class _PythonAnalyzer(ast.NodeVisitor):
     def _record_call_risk(self, name: str, node: ast.Call) -> None:
         rule, description = _PYTHON_CALL_RISKS[name]
         self.findings.append(_finding(
-            rule, f'{name}() {description}', node))
+            rule, f'{name}() {description}', node,
+            high_risk=name in _HIGH_PYTHON_CALL_RISKS))
 
     def _check_open_mode(self, node: ast.Call, owner: str) -> None:
         mode_node = node.args[1] if len(node.args) > 1 else None
@@ -395,6 +418,7 @@ _SHELL_WRAPPERS = {
 _SHELL_COMMANDS_WITH_VALUES = {
     '-u', '--unset', '-C', '--chdir', '-S', '--split-string',
     '-a', '--login', '-g', '--group', '-U', '--user',
+    '-s', '--signal', '-k', '--kill-after',
 }
 
 _SENSITIVE_PARTS = {
@@ -425,14 +449,19 @@ def _literal_word(node: Node, source: bytes) -> str | None:
     return decoded[0] if len(decoded) == 1 else None
 
 
-def _shell_words(node: Node, source: bytes) -> tuple[str, list[str]] | None:
-    """Return a literal command name and arguments, or None if dynamic."""
+def _shell_command_name(node: Node, source: bytes) -> str | None:
+    """Return a statically known command name, if one can be decoded."""
     name_node = node.child_by_field_name('name')
     if name_node is None or name_node.type != 'command_name':
         return None
     if len(name_node.children) != 1:
         return None
-    name = _literal_word(name_node.children[0], source)
+    return _literal_word(name_node.children[0], source)
+
+
+def _shell_words(node: Node, source: bytes) -> tuple[str, list[str]] | None:
+    """Return a literal command name and arguments, or None if dynamic."""
+    name = _shell_command_name(node, source)
     if name is None:
         return None
     words: list[str] = []
@@ -550,6 +579,10 @@ def _assess_git(args: list[str], node: Node, findings: list[RiskFinding]) -> Non
     subcommand, subargs = _git_subcommand(args)
     if not subcommand:
         return
+    recursive_reason = recursive_git_delete_reason(subcommand, subargs)
+    if recursive_reason is not None:
+        findings.append(_finding(
+            'shell-recursive-delete', recursive_reason, node, high_risk=True))
     if subcommand in {'reset', 'rebase', 'filter-branch', 'filter-repo'}:
         findings.append(_finding(
             'shell-destructive-git',
@@ -582,6 +615,13 @@ def _assess_shell_command(node: Node, source: bytes, depth: int,
                           uncertainties: list[str]) -> None:
     parsed = _shell_words(node, source)
     if parsed is None:
+        command_name = _shell_command_name(node, source)
+        if command_name is not None:
+            reason = recursive_delete_text_reason(
+                command_name, _node_text(node, source))
+            if reason is not None:
+                findings.append(_finding(
+                    'shell-recursive-delete', reason, node, high_risk=True))
         uncertainties.append(
             f'command at line {_line(node)} has dynamic or unsupported syntax')
         return
@@ -591,6 +631,11 @@ def _assess_shell_command(node: Node, source: bytes, depth: int,
         uncertainties.append(
             f'wrapper {original_name!r} can change what executes')
     base = name.rsplit('/', 1)[-1]
+
+    recursive_reason = recursive_delete_reason(name, args)
+    if recursive_reason is not None:
+        findings.append(_finding(
+            'shell-recursive-delete', recursive_reason, node, high_risk=True))
 
     if base in _DESTRUCTIVE_SHELL_COMMANDS:
         findings.append(_finding(

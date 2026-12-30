@@ -12,11 +12,16 @@ MAX_MESSAGE_HEIGHT = 200
 def _assessment_text(assessment: RiskAssessment) -> str:
     """Format findings and uncertainty for the confirmation dialog."""
     lines = []
+    if assessment.high_risk:
+        lines.append(
+            'High-risk recursive deletion: confirmation is required even in '
+            'unsafe mode.')
     if assessment.findings:
         lines.append('Detected risks:')
         for finding in assessment.findings:
             location = f' (line {finding.line})' if finding.line else ''
-            lines.append(f'- {finding.message}{location}')
+            severity = ' [HIGH RISK]' if finding.high_risk else ''
+            lines.append(f'- {finding.message}{severity}{location}')
     if assessment.uncertain:
         lines.append(
             'Failed to perform a risk assessment')

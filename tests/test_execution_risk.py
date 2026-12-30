@@ -282,3 +282,193 @@ def test_public_analyzer_does_not_mutate_input():
     before = ast.dump(ast.parse(code))
     assess_python(code)
     assert ast.dump(ast.parse(code)) == before
+
+
+# ---------------------------------------------------------------------------
+# High-risk recursive deletion and the hidden unsafe setting
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def unsafe_setting(monkeypatch):
+    """Set unsafe mode for one test without changing persistent settings."""
+    def set_unsafe(value):
+        monkeypatch.setattr(
+            execution_risk.settings, 'sigmund_mcp_relay_unsafe', value)
+    return set_unsafe
+
+
+@pytest.mark.parametrize('code', [
+    'import shutil\nshutil.rmtree("/tmp/x")',
+    'import shutil as s\ns.rmtree("/tmp/x")',
+    'from shutil import rmtree\nrmtree("/tmp/x")',
+    'import os\nos.removedirs("/tmp/x")',
+    'from os import removedirs\nremovedirs("/tmp/x")',
+    'from distutils.dir_util import remove_tree\nremove_tree("/tmp/x")',
+    'import distutils.dir_util\ndistutils.dir_util.remove_tree("/tmp/x")',
+    'from setuptools._distutils.dir_util import remove_tree\nremove_tree("/tmp/x")',
+])
+def test_python_recursive_removal_is_high_risk(code, unsafe_setting):
+    unsafe_setting(True)
+    assessment = assess_python(code)
+    assert assessment.high_risk
+    assert assessment.requires_confirmation
+    assert any(finding.high_risk for finding in assessment.findings)
+
+
+@pytest.mark.parametrize('command', [
+    'rm -r /tmp/x',
+    'rm -R /tmp/x',
+    'rm --recursive /tmp/x',
+    'rm -rf /tmp/x',
+    'rm -fr /tmp/x',
+    'rm -rv /tmp/x',
+    '/bin/rm -rf /tmp/x',
+    'rmdir -p a/b/c',
+    'rmdir --parents a/b/c',
+    'find . -delete',
+    'find . -exec rm {} +',
+    'find . -execdir rm -rf {} +',
+    'xargs rm',
+    'xargs -0 rm -r',
+    'rsync -a --delete source/ destination/',
+    'rsync -a --delete-after source/ destination/',
+    'python -m venv --clear .venv',
+    'python3 -m virtualenv --clear .venv',
+    'uv venv --clear .venv',
+    'uv venv -c .venv',
+    'virtualenv --clear .venv',
+    'timeout -s KILL 5 rm -rf /tmp/x',
+])
+def test_common_recursive_shell_deletion_is_high_risk(command, unsafe_setting):
+    unsafe_setting(True)
+    assessment = assess_shell(command)
+    assert assessment.high_risk, assessment
+    assert assessment.requires_confirmation, assessment
+    assert 'shell-recursive-delete' in rules(assessment)
+
+
+@pytest.mark.parametrize(('command', 'subcommand'), [
+    ('git clean -fd', 'clean'),
+    ('git clean -fdx', 'clean'),
+    ('git clean -ffdx', 'clean'),
+    ('git rm -r folder', 'rm'),
+    ('git worktree remove --force ../worktree', 'worktree'),
+])
+def test_common_recursive_git_deletion_is_high_risk(command, subcommand, unsafe_setting):
+    unsafe_setting(True)
+    assessment = assess_shell(command)
+    assert assessment.high_risk, assessment
+    assert assessment.requires_confirmation
+    assert 'shell-recursive-delete' in rules(assessment)
+
+
+@pytest.mark.parametrize('command', [
+    'rm -f /tmp/file.txt',
+    'rmdir /tmp/empty',
+    'find . -exec echo -delete \\;',
+    'find . -exec echo hello \\;',
+    'xargs echo',
+    'rsync --dry-run --delete source/ destination/',
+    'git clean -f',
+    'git clean -nfd',
+    'git rm -r --cached folder',
+    'git rm -n -r folder',
+    'git worktree remove ../worktree',
+    'python -m venv .venv',
+    'uv venv .venv',
+])
+def test_non_recursive_or_non_destructive_forms_are_not_high_risk(command, unsafe_setting):
+    unsafe_setting(True)
+    assessment = assess_shell(command)
+    assert not assessment.high_risk, assessment
+    assert 'shell-recursive-delete' not in rules(assessment)
+
+
+def test_unsafe_auto_accepts_ordinary_findings_and_uncertainty(unsafe_setting):
+    unsafe_setting(True)
+    ordinary = assess_python('import os\nos.remove("example")')
+    assert ordinary.findings
+    assert not ordinary.high_risk
+    assert not ordinary.requires_confirmation
+
+    uncertain = assess_shell('echo $HOME')
+    assert uncertain.uncertain
+    assert not uncertain.requires_confirmation
+
+
+def test_safe_mode_still_requires_all_findings_and_uncertainty(unsafe_setting):
+    unsafe_setting(False)
+    assert assess_python('import os\nos.remove("example")').requires_confirmation
+    assert assess_shell('echo $HOME').requires_confirmation
+
+
+def test_high_risk_survives_merge_and_unsafe_mode(unsafe_setting):
+    unsafe_setting(True)
+    assessment = assess_jupyter('print("before")\n!rm -rf /tmp/x\n')
+    assert assessment.high_risk
+    assert assessment.requires_confirmation
+
+
+def test_high_risk_warning_is_displayed(qapp, unsafe_setting):
+    from pyqt_code_editor.components.sigmund_mcp_relay.confirm_run_code_dialog \
+        import _assessment_text
+
+    unsafe_setting(True)
+    assessment = assess_shell('rm -rf /tmp/x')
+    text = _assessment_text(assessment)
+    assert 'High-risk recursive deletion' in text
+    assert 'unsafe mode' in text
+    assert '[HIGH RISK]' in text
+
+
+@pytest.mark.parametrize('command', [
+    'rm -rf $HOME',
+    'rm -rf ${HOME}',
+    'find . -exec rm $HOME \\;',
+    'xargs rm $HOME',
+    'rsync -a --delete $SOURCE $DESTINATION',
+])
+def test_dynamic_recursive_delete_remains_high_risk_in_unsafe_mode(
+        command, unsafe_setting):
+    """Unanalyzable runtime paths must not make a direct deletion auto-accepted."""
+    unsafe_setting(True)
+    assessment = assess_shell(command)
+    assert assessment.uncertain
+    assert assessment.high_risk
+    assert assessment.requires_confirmation
+
+
+def test_dynamic_non_delete_command_is_only_uncertain(unsafe_setting):
+    unsafe_setting(True)
+    assessment = assess_shell('echo $HOME')
+    assert assessment.uncertain
+    assert not assessment.high_risk
+    assert not assessment.requires_confirmation
+
+
+@pytest.mark.parametrize('command', [
+    'git clean -fd $HOME',
+    'git rm -r $HOME',
+    'git worktree remove --force $HOME',
+    'timeout -s KILL 5 rm -rf $HOME',
+    'env FOO=bar rm -rf $HOME',
+    'sudo rm -rf $HOME',
+])
+def test_dynamic_git_and_wrapped_delete_remain_high_risk(
+        command, unsafe_setting):
+    unsafe_setting(True)
+    assessment = assess_shell(command)
+    assert assessment.high_risk, assessment
+    assert assessment.requires_confirmation
+
+
+@pytest.mark.parametrize('command', [
+    'git clean -nfd $HOME',
+    'git rm -r --cached $HOME',
+    'git worktree remove $HOME',
+])
+def test_dynamic_non_destructive_git_forms_are_not_high_risk(
+        command, unsafe_setting):
+    unsafe_setting(True)
+    assessment = assess_shell(command)
+    assert not assessment.high_risk, assessment

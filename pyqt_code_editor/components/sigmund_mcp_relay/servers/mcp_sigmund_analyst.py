@@ -83,7 +83,7 @@ MAX_UNSAVED_BUFFER = 50_000  # characters; guards against huge unsaved buffers
 # server, chosen by the user (see sigmund_mcp_relay_widget.pick_execution_policy).
 EXECUTION_DISABLED = 'disabled'  # tools exist, but refuse to run anything
 EXECUTION_CONFIRM = 'confirm'  # the user approves every command
-EXECUTION_ALLOW = 'allow'  # routine commands run; risks always confirm
+EXECUTION_ALLOW = 'allow'  # routine commands run; risks confirm unless unsafe
 EXECUTION_POLICIES = (EXECUTION_DISABLED, EXECUTION_CONFIRM, EXECUTION_ALLOW)
 
 EXECUTION_REFUSED = (
@@ -572,10 +572,11 @@ def make_mcp(editor_panel):
                 'refusal is not an error, and the command should not be '
                 'retried unless the user asks for it.'),
             EXECUTION_ALLOW: (
-                'Routine commands run without confirmation. Detected '
-                'destructive operations, sensitive paths, dynamic constructs, '
-                'and code that cannot be analyzed always require user '
-                'approval. This risk gate is not a sandbox; prefer the least '
+                'Routine commands run without confirmation. Detected risks '
+                'and uncertain analysis require user approval, unless the '
+                'hidden unsafe setting is enabled. High-risk recursive '
+                'deletion always requires approval, even in unsafe mode. '
+                'This risk gate is not a sandbox; prefer the least '
                 'destructive command that does the job.'),
         }[execution_policy]
         

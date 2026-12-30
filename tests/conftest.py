@@ -20,6 +20,19 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 logging.getLogger('pyqt_code_editor').setLevel(logging.WARNING)
 
 
+@pytest.fixture(autouse=True)
+def safe_execution_by_default(monkeypatch):
+    """Keep the user's persisted unsafe setting out of behavior tests.
+
+    Tests for unsafe mode opt in explicitly with monkeypatch. Restoring the
+    value after each test also prevents one test's choice leaking into another.
+    No setting is written to QSettings or to the user's configuration file.
+    """
+    from pyqt_code_editor import settings
+
+    monkeypatch.setattr(settings, 'sigmund_mcp_relay_unsafe', False)
+
+
 @pytest.fixture(scope='session')
 def qapp():
     """The one and only QApplication, shared by every test in the session."""
